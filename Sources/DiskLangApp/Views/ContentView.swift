@@ -3,6 +3,7 @@ import AppKit
 import DiskCore
 
 struct ContentView: View {
+    @Environment(AppSettings.self) private var settings
     @State var viewModel = DiskViewModel()
     @State private var pendingDeletePartition: PartitionItem?
     @State private var pendingZeroDisk: DiskDevice?
@@ -42,36 +43,42 @@ struct ContentView: View {
             }
         }
         .confirmationDialog(
-            "确认删除分区？",
+            settings.t("确认删除分区？", "Delete Partition?"),
             isPresented: Binding(
                 get: { pendingDeletePartition != nil },
                 set: { if !$0 { pendingDeletePartition = nil } }
             ),
             presenting: pendingDeletePartition
         ) { part in
-            Button("确认删除 \(part.deviceIdentifier) (\(part.volumeName))", role: .destructive) {
+            Button(settings.t("确认删除 \(part.deviceIdentifier) (\(part.volumeName))", "Delete \(part.deviceIdentifier) (\(part.volumeName))"), role: .destructive) {
                 viewModel.deletePartition(part)
                 pendingDeletePartition = nil
             }
-            Button("取消", role: .cancel) { pendingDeletePartition = nil }
+            Button(settings.t("取消", "Cancel"), role: .cancel) { pendingDeletePartition = nil }
         } message: { part in
-            Text("删除后分区 \(part.deviceIdentifier) 内的数据将丢失并释放为未分配空间。")
+            Text(settings.t(
+                "删除后分区 \(part.deviceIdentifier) 内的数据将丢失并释放为未分配空间。",
+                "All data on \(part.deviceIdentifier) will be erased and released as unallocated space."
+            ))
         }
         .confirmationDialog(
-            "确认对整块磁盘执行扇区清零？",
+            settings.t("确认对整块磁盘执行扇区清零？", "Zero-Fill Entire Disk?"),
             isPresented: Binding(
                 get: { pendingZeroDisk != nil },
                 set: { if !$0 { pendingZeroDisk = nil } }
             ),
             presenting: pendingZeroDisk
         ) { disk in
-            Button("确认清零擦除 \(disk.deviceIdentifier)", role: .destructive) {
+            Button(settings.t("确认清零擦除 \(disk.deviceIdentifier)", "Zero-Fill \(disk.deviceIdentifier)"), role: .destructive) {
                 viewModel.zeroFillDisk(disk)
                 pendingZeroDisk = nil
             }
-            Button("取消", role: .cancel) { pendingZeroDisk = nil }
+            Button(settings.t("取消", "Cancel"), role: .cancel) { pendingZeroDisk = nil }
         } message: { disk in
-            Text("⚠️ 将向 \(disk.deviceNode) (\(disk.mediaName)) 写入全零数据，不可恢复！")
+            Text(settings.t(
+                "⚠️ 将向 \(disk.deviceNode) (\(disk.mediaName)) 写入全零数据，不可恢复！",
+                "⚠️ This will overwrite \(disk.deviceNode) (\(disk.mediaName)) with zeros. This cannot be undone!"
+            ))
         }
         .onAppear {
             viewModel.startMonitoring()
@@ -81,15 +88,24 @@ struct ContentView: View {
         }
     }
 
+    private func workspaceTitle(_ mode: WorkspaceMode) -> String {
+        switch mode {
+        case .partitions: return settings.t("分区管理", "Partitions")
+        case .recovery: return settings.t("数据恢复", "Recovery")
+        case .diagnostics: return settings.t("坏道与 S.M.A.R.T.", "Health & SMART")
+        case .diskTest: return settings.t("磁盘测试", "Disk Test")
+        }
+    }
+
     // MARK: - Sidebar (Disk & Partition Tree)
 
     private var sidebarView: some View {
         List {
             if viewModel.disks.isEmpty && !viewModel.isLoading {
                 ContentUnavailableView(
-                    "未检测到磁盘",
+                    settings.t("未检测到磁盘", "No Disks Detected"),
                     systemImage: "externaldrive.badge.questionmark",
-                    description: Text("请点击刷新或创建一个虚拟测试盘。")
+                    description: Text(settings.t("请点击刷新或创建一个虚拟测试盘。", "Click Refresh or create a virtual test disk."))
                 )
             } else {
                 ForEach(viewModel.disks) { disk in
@@ -121,9 +137,9 @@ struct ContentView: View {
                         Text(disk.deviceIdentifier)
                             .font(.subheadline.bold())
                         if disk.isSystemDisk {
-                            badge("系统", color: .orange)
+                            badge(settings.t("系统", "System"), color: .orange)
                         } else if disk.isVirtual {
-                            badge("虚拟", color: .purple)
+                            badge(settings.t("虚拟", "Virtual"), color: .purple)
                         } else if disk.isSynthesizedAPFS {
                             badge("APFS", color: .blue)
                         }
@@ -189,17 +205,27 @@ struct ContentView: View {
 
     private var detailView: some View {
         VStack(spacing: 0) {
-            // Top Workspace Switcher Bar
+            // Top Workspace Switcher Bar + Language Quick Toggle
             HStack {
-                Picker("功能区", selection: $viewModel.workspaceMode) {
+                Picker("", selection: $viewModel.workspaceMode) {
                     ForEach(WorkspaceMode.allCases) { mode in
-                        Label(mode.rawValue, systemImage: mode.icon).tag(mode)
+                        Label(workspaceTitle(mode), systemImage: mode.icon).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
                 .frame(width: 520)
 
                 Spacer()
+
+                Button {
+                    settings.toggleLanguage()
+                } label: {
+                    Label(settings.isEnglish ? "中文" : "EN", systemImage: "globe")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help(settings.t("切换界面语言 (中文 / English)", "Switch Language (Chinese / English)"))
 
                 Text("DiskLang by AIYeon")
                     .font(.caption2)
@@ -238,7 +264,7 @@ struct ContentView: View {
             if viewModel.isOperating {
                 ZStack {
                     Color.black.opacity(0.2)
-                    ProgressView("正在执行磁盘操作…")
+                    ProgressView(settings.t("正在执行磁盘操作…", "Executing disk operation…"))
                         .padding(20)
                         .background(.regularMaterial)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -273,9 +299,12 @@ struct ContentView: View {
             }
         } else {
             ContentUnavailableView(
-                "请选择左侧磁盘",
+                settings.t("请选择左侧磁盘", "Select a Disk"),
                 systemImage: "internaldrive",
-                description: Text("支持查看物理硬盘、APFS 容器以及虚拟测试磁盘的分区布局。")
+                description: Text(settings.t(
+                    "支持查看物理硬盘、APFS 容器以及虚拟测试磁盘的分区布局。",
+                    "Inspect physical drives, APFS containers, and virtual test disks."
+                ))
             )
         }
     }
@@ -286,7 +315,7 @@ struct ContentView: View {
                 .font(.title)
                 .foregroundStyle(disk.isVirtual ? .purple : .accentColor)
                 .frame(width: 40, height: 40)
-                .background(Color.accentColor.opacity(0.1))
+                .background(Color.accentColor.opacity(0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
             VStack(alignment: .leading, spacing: 3) {
@@ -301,7 +330,7 @@ struct ContentView: View {
                     Label(ByteFormat.string(from: disk.sizeBytes), systemImage: "chart.pie")
                     Label(disk.scheme.displayName, systemImage: "tablecells")
                     Label(disk.busProtocol, systemImage: "cable.connector")
-                    Label("\(disk.blockSize) B/扇区", systemImage: "square.grid.2x2")
+                    Label("\(disk.blockSize) B/\(settings.t("扇区", "sector"))", systemImage: "square.grid.2x2")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -311,7 +340,7 @@ struct ContentView: View {
 
             HStack(spacing: 6) {
                 if !disk.isSystemDisk && !disk.isSynthesizedAPFS {
-                    Button("快速多分区") {
+                    Button(settings.t("快速多分区", "Quick Partition")) {
                         viewModel.activeSheet = .quickPartition(disk)
                     }
                     .controlSize(.small)
@@ -319,12 +348,12 @@ struct ContentView: View {
                 }
 
                 if disk.isVirtual {
-                    Button("弹出并删除", role: .destructive) {
+                    Button(settings.t("弹出并删除", "Eject & Delete"), role: .destructive) {
                         viewModel.detachVirtualDisk(disk, deleteFile: true)
                     }
                     .controlSize(.small)
                 } else if disk.isSynthesizedAPFS {
-                    Button("添加 APFS 宗卷") {
+                    Button(settings.t("添加 APFS 宗卷", "Add APFS Volume")) {
                         viewModel.activeSheet = .addAPFSVolume(disk)
                     }
                     .controlSize(.small)
@@ -337,13 +366,13 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                .stroke(Color.primary.opacity(0.1), lineWidth: 1)
         )
     }
 
     private func partitionTable(_ disk: DiskDevice) -> some View {
         Table(disk.displayEntries, selection: $viewModel.selectedPartitionID) {
-            TableColumn("设备号") { part in
+            TableColumn(settings.t("设备号", "Device")) { part in
                 HStack(spacing: 4) {
                     Text(part.deviceIdentifier)
                         .font(.system(.body, design: .monospaced))
@@ -356,32 +385,32 @@ struct ContentView: View {
             }
             .width(min: 80, ideal: 95)
 
-            TableColumn("卷标名称") { part in
-                Text(part.volumeName.isEmpty ? "未命名" : part.volumeName)
+            TableColumn(settings.t("卷标名称", "Volume Name")) { part in
+                Text(part.volumeName.isEmpty ? settings.t("未命名", "Untitled") : part.volumeName)
             }
             .width(min: 100, ideal: 135)
 
-            TableColumn("文件系统 / 类型") { part in
+            TableColumn(settings.t("文件系统 / 类型", "File System")) { part in
                 Text(part.filesystemType ?? part.content)
                     .foregroundStyle(.secondary)
             }
             .width(min: 110, ideal: 145)
 
-            TableColumn("总容量") { part in
+            TableColumn(settings.t("总容量", "Size")) { part in
                 Text(ByteFormat.string(from: part.sizeBytes))
                     .monospacedDigit()
             }
             .width(min: 80, ideal: 95)
 
-            TableColumn("可用空间") { part in
+            TableColumn(settings.t("可用空间", "Free")) { part in
                 Text(part.freeBytes.map(ByteFormat.string) ?? "—")
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
             .width(min: 80, ideal: 95)
 
-            TableColumn("挂载点") { part in
-                Text(part.mountPoint ?? "未挂载")
+            TableColumn(settings.t("挂载点", "Mount Point")) { part in
+                Text(part.mountPoint ?? settings.t("未挂载", "Not Mounted"))
                     .foregroundStyle(part.isMounted ? .primary : .secondary)
                     .lineLimit(1)
             }
@@ -390,7 +419,7 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                .stroke(Color.primary.opacity(0.1), lineWidth: 1)
         )
         .contextMenu(forSelectionType: PartitionItem.ID.self) { selectedIDs in
             if let id = selectedIDs.first,
@@ -416,7 +445,7 @@ struct ContentView: View {
             Button {
                 NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: mountPoint)
             } label: {
-                Label("在访达 (Finder) 中打开", systemImage: "folder")
+                Label(settings.t("在访达 (Finder) 中打开", "Reveal in Finder"), systemImage: "folder")
             }
         }
 
@@ -424,7 +453,10 @@ struct ContentView: View {
             viewModel.selectPartition(part, in: disk)
             viewModel.toggleMount(part)
         } label: {
-            Label(part.isMounted ? "卸载分区" : "挂载分区", systemImage: part.isMounted ? "eject" : "tray.and.arrow.down")
+            Label(
+                part.isMounted ? settings.t("卸载分区", "Unmount") : settings.t("挂载分区", "Mount"),
+                systemImage: part.isMounted ? "eject" : "tray.and.arrow.down"
+            )
         }
         .disabled(part.isSystemProtected)
 
@@ -434,7 +466,7 @@ struct ContentView: View {
             viewModel.selectPartition(part, in: disk)
             viewModel.activeSheet = .splitPartition(part)
         } label: {
-            Label("拆分 / 新建分区…", systemImage: "square.split.2x1")
+            Label(settings.t("拆分 / 新建分区…", "Split / New Partition…"), systemImage: "square.split.2x1")
         }
         .disabled(part.isSystemProtected || part.isAPFSVolume)
 
@@ -442,7 +474,7 @@ struct ContentView: View {
             viewModel.selectPartition(part, in: disk)
             viewModel.activeSheet = .eraseVolume(part)
         } label: {
-            Label("格式化当前分区…", systemImage: "eraser")
+            Label(settings.t("格式化当前分区…", "Format Partition…"), systemImage: "eraser")
         }
         .disabled(part.isSystemProtected)
 
@@ -450,7 +482,7 @@ struct ContentView: View {
             viewModel.selectPartition(part, in: disk)
             viewModel.activeSheet = .resizePartition(part)
         } label: {
-            Label("无损调整分区大小…", systemImage: "arrow.left.and.right.square")
+            Label(settings.t("无损调整分区大小…", "Resize Partition…"), systemImage: "arrow.left.and.right.square")
         }
         .disabled(part.isSystemProtected || part.isAPFSVolume)
 
@@ -458,14 +490,14 @@ struct ContentView: View {
             viewModel.selectPartition(part, in: disk)
             viewModel.activeSheet = .renameVolume(part)
         } label: {
-            Label("更改卷标…", systemImage: "pencil")
+            Label(settings.t("更改卷标…", "Rename Volume…"), systemImage: "pencil")
         }
 
         Button(role: .destructive) {
             viewModel.selectPartition(part, in: disk)
             pendingDeletePartition = part
         } label: {
-            Label("删除当前分区", systemImage: "trash")
+            Label(settings.t("删除当前分区", "Delete Partition"), systemImage: "trash")
         }
         .disabled(part.isSystemProtected)
 
@@ -475,14 +507,14 @@ struct ContentView: View {
             viewModel.selectPartition(part, in: disk)
             viewModel.verifyPartition(part)
         } label: {
-            Label("校验文件系统 (Verify)", systemImage: "checkmark.shield")
+            Label(settings.t("校验文件系统 (Verify)", "Verify File System"), systemImage: "checkmark.shield")
         }
 
         Button {
             viewModel.selectPartition(part, in: disk)
             viewModel.repairPartition(part)
         } label: {
-            Label("修复文件系统 (Repair)", systemImage: "wrench.and.screwdriver")
+            Label(settings.t("修复文件系统 (Repair)", "Repair File System"), systemImage: "wrench.and.screwdriver")
         }
         .disabled(part.isSystemProtected)
 
@@ -492,14 +524,14 @@ struct ContentView: View {
             viewModel.selectPartition(part, in: disk)
             viewModel.activeSheet = .createImage(sourceDevice: part.deviceNode, defaultName: part.deviceIdentifier)
         } label: {
-            Label("备份分区为镜像 (.dmg)…", systemImage: "externaldrive.badge.plus")
+            Label(settings.t("备份分区为镜像 (.dmg)…", "Backup Partition to Image (.dmg)…"), systemImage: "externaldrive.badge.plus")
         }
 
         Button {
             viewModel.selectPartition(part, in: disk)
             viewModel.activeSheet = .cloneVolume(target: part)
         } label: {
-            Label("克隆镜像/卷到此分区…", systemImage: "doc.on.doc")
+            Label(settings.t("克隆镜像/卷到此分区…", "Clone Image/Volume Here…"), systemImage: "doc.on.doc")
         }
         .disabled(part.isSystemProtected)
 
@@ -509,21 +541,21 @@ struct ContentView: View {
             viewModel.selectPartition(part, in: disk)
             viewModel.workspaceMode = .diskTest
         } label: {
-            Label("磁盘测速与扩容检测…", systemImage: "speedometer")
+            Label(settings.t("磁盘测速与扩容检测…", "Speed Benchmark & Fake-Capacity Test…"), systemImage: "speedometer")
         }
 
         Button {
             viewModel.selectPartition(part, in: disk)
             viewModel.workspaceMode = .recovery
         } label: {
-            Label("恢复此磁盘数据…", systemImage: "doc.text.magnifyingglass")
+            Label(settings.t("恢复此磁盘数据…", "Recover Data…"), systemImage: "doc.text.magnifyingglass")
         }
 
         Button {
             viewModel.selectPartition(part, in: disk)
             viewModel.selectedInspectorTab = .details
         } label: {
-            Label("查看分区属性", systemImage: "info.circle")
+            Label(settings.t("查看分区属性", "Partition Properties"), systemImage: "info.circle")
         }
     }
 
@@ -534,7 +566,7 @@ struct ContentView: View {
                 viewModel.selectDisk(disk)
                 viewModel.activeSheet = .quickPartition(disk)
             } label: {
-                Label("快速多分区…", systemImage: "rectangle.split.3x1")
+                Label(settings.t("快速多分区…", "Quick Partition…"), systemImage: "rectangle.split.3x1")
             }
         }
 
@@ -543,7 +575,7 @@ struct ContentView: View {
                 viewModel.selectDisk(disk)
                 viewModel.activeSheet = .addAPFSVolume(disk)
             } label: {
-                Label("添加 APFS 宗卷…", systemImage: "plus.rectangle.on.folder")
+                Label(settings.t("添加 APFS 宗卷…", "Add APFS Volume…"), systemImage: "plus.rectangle.on.folder")
             }
         }
 
@@ -551,7 +583,7 @@ struct ContentView: View {
             viewModel.selectDisk(disk)
             viewModel.activeSheet = .eraseDisk(disk)
         } label: {
-            Label("重建整盘分区表 (GPT/MBR)…", systemImage: "internaldrive.trianglebadge.exclamationmark")
+            Label(settings.t("重建整盘分区表 (GPT/MBR)…", "Rebuild Partition Table (GPT/MBR)…"), systemImage: "internaldrive.trianglebadge.exclamationmark")
         }
         .disabled(disk.isSystemDisk || disk.isSynthesizedAPFS)
 
@@ -561,7 +593,7 @@ struct ContentView: View {
             viewModel.selectDisk(disk)
             viewModel.backupPartitionTable()
         } label: {
-            Label("备份分区表 (.ptbak)…", systemImage: "square.and.arrow.down")
+            Label(settings.t("备份分区表 (.ptbak)…", "Backup Partition Table (.ptbak)…"), systemImage: "square.and.arrow.down")
         }
 
         Button {
@@ -570,14 +602,14 @@ struct ContentView: View {
             viewModel.selectedInspectorTab = .gptTable
             viewModel.loadCurrentSector()
         } label: {
-            Label("查看 GPT 分区表结构", systemImage: "tablecells")
+            Label(settings.t("查看 GPT 分区表结构", "Inspect GPT Table"), systemImage: "tablecells")
         }
 
         Button {
             viewModel.selectDisk(disk)
             viewModel.jumpToHex(lba: 0)
         } label: {
-            Label("查看扇区十六进制 (LBA 0)", systemImage: "cpu")
+            Label(settings.t("查看扇区十六进制 (LBA 0)", "View Raw Sector Hex (LBA 0)"), systemImage: "cpu")
         }
 
         Divider()
@@ -586,21 +618,21 @@ struct ContentView: View {
             viewModel.selectDisk(disk)
             viewModel.workspaceMode = .recovery
         } label: {
-            Label("数据恢复 / 搜索丢失分区", systemImage: "doc.text.magnifyingglass")
+            Label(settings.t("数据恢复 / 搜索丢失分区", "Data & Partition Recovery"), systemImage: "doc.text.magnifyingglass")
         }
 
         Button {
             viewModel.selectDisk(disk)
             viewModel.workspaceMode = .diagnostics
         } label: {
-            Label("坏道检测与 S.M.A.R.T. 诊断", systemImage: "waveform.path.ecg")
+            Label(settings.t("坏道检测与 S.M.A.R.T. 诊断", "Bad Sector Scan & S.M.A.R.T."), systemImage: "waveform.path.ecg")
         }
 
         Button {
             viewModel.selectDisk(disk)
             viewModel.workspaceMode = .diskTest
         } label: {
-            Label("磁盘测速 / 扩容检测 / 老化测试", systemImage: "speedometer")
+            Label(settings.t("磁盘测速 / 扩容检测 / 老化测试", "Speed / Capacity / Aging Test"), systemImage: "speedometer")
         }
 
         Divider()
@@ -609,14 +641,14 @@ struct ContentView: View {
             viewModel.selectDisk(disk)
             viewModel.activeSheet = .createImage(sourceDevice: disk.deviceNode, defaultName: disk.deviceIdentifier)
         } label: {
-            Label("备份整盘为镜像 (.dmg)…", systemImage: "externaldrive.badge.plus")
+            Label(settings.t("备份整盘为镜像 (.dmg)…", "Backup Whole Disk to Image (.dmg)…"), systemImage: "externaldrive.badge.plus")
         }
 
         Button(role: .destructive) {
             viewModel.selectDisk(disk)
             pendingZeroDisk = disk
         } label: {
-            Label("安全擦除 / 扇区清零", systemImage: "flame")
+            Label(settings.t("安全擦除 / 扇区清零", "Secure Wipe / Zero-Fill"), systemImage: "flame")
         }
         .disabled(disk.isSystemDisk || disk.isSynthesizedAPFS)
 
@@ -625,7 +657,7 @@ struct ContentView: View {
             Button(role: .destructive) {
                 viewModel.detachVirtualDisk(disk, deleteFile: true)
             } label: {
-                Label("弹出并删除虚拟测试盘", systemImage: "eject.fill")
+                Label(settings.t("弹出并删除虚拟测试盘", "Eject & Delete Virtual Disk"), systemImage: "eject.fill")
             }
         }
     }
@@ -638,18 +670,18 @@ struct ContentView: View {
             Button {
                 Task { await viewModel.refreshDisks() }
             } label: {
-                Label("刷新", systemImage: "arrow.clockwise")
+                Label(settings.t("刷新", "Refresh"), systemImage: "arrow.clockwise")
             }
 
             Menu {
-                Button("新建虚拟测试盘 (.dmg)") {
+                Button(settings.t("新建虚拟测试盘 (.dmg)", "New Virtual Test Disk (.dmg)")) {
                     viewModel.activeSheet = .createVirtualDisk
                 }
-                Button("加载外部镜像 (.dmg / .img / .iso)") {
+                Button(settings.t("加载外部镜像 (.dmg / .img / .iso)", "Attach External Image (.dmg / .img / .iso)")) {
                     viewModel.attachExternalImagePanel()
                 }
                 Divider()
-                Button("备份当前磁盘/分区为镜像") {
+                Button(settings.t("备份当前磁盘/分区为镜像", "Backup Selected Disk/Partition to Image")) {
                     if let part = viewModel.selectedPartition {
                         viewModel.activeSheet = .createImage(sourceDevice: part.deviceNode, defaultName: part.deviceIdentifier)
                     } else if let disk = viewModel.selectedDisk {
@@ -657,14 +689,14 @@ struct ContentView: View {
                     }
                 }
                 .disabled(viewModel.selectedDisk == nil)
-                Button("克隆镜像/卷到选中分区") {
+                Button(settings.t("克隆镜像/卷到选中分区", "Clone Image/Volume to Partition")) {
                     if let part = viewModel.selectedPartition {
                         viewModel.activeSheet = .cloneVolume(target: part)
                     }
                 }
                 .disabled(viewModel.selectedPartition == nil || (viewModel.selectedPartition?.isSystemProtected ?? true))
             } label: {
-                Label("镜像与克隆", systemImage: "opticaldiscdrive.fill")
+                Label(settings.t("镜像与克隆", "Image & Clone"), systemImage: "opticaldiscdrive.fill")
             }
 
             Divider()
@@ -674,7 +706,7 @@ struct ContentView: View {
                     viewModel.activeSheet = .splitPartition(part)
                 }
             } label: {
-                Label("拆分/新建", systemImage: "square.split.2x1")
+                Label(settings.t("拆分/新建", "Split/New"), systemImage: "square.split.2x1")
             }
             .disabled(viewModel.selectedPartition == nil || (viewModel.selectedPartition?.isSystemProtected ?? true) || (viewModel.selectedPartition?.isAPFSVolume ?? false))
 
@@ -683,7 +715,7 @@ struct ContentView: View {
                     viewModel.activeSheet = .eraseVolume(part)
                 }
             } label: {
-                Label("格式化", systemImage: "eraser")
+                Label(settings.t("格式化", "Format"), systemImage: "eraser")
             }
             .disabled(viewModel.selectedPartition == nil || (viewModel.selectedPartition?.isSystemProtected ?? true))
 
@@ -692,7 +724,7 @@ struct ContentView: View {
                     viewModel.activeSheet = .resizePartition(part)
                 }
             } label: {
-                Label("调整大小", systemImage: "arrow.left.and.right.square")
+                Label(settings.t("调整大小", "Resize"), systemImage: "arrow.left.and.right.square")
             }
             .disabled(viewModel.selectedPartition == nil || (viewModel.selectedPartition?.isSystemProtected ?? true) || (viewModel.selectedPartition?.isAPFSVolume ?? false))
 
@@ -701,7 +733,7 @@ struct ContentView: View {
                     pendingDeletePartition = part
                 }
             } label: {
-                Label("删除", systemImage: "trash")
+                Label(settings.t("删除", "Delete"), systemImage: "trash")
             }
             .disabled(viewModel.selectedPartition == nil || (viewModel.selectedPartition?.isSystemProtected ?? true))
 
@@ -711,26 +743,29 @@ struct ContentView: View {
                 }
             } label: {
                 let mounted = viewModel.selectedPartition?.isMounted ?? false
-                Label(mounted ? "卸载" : "挂载", systemImage: mounted ? "eject" : "tray.and.arrow.down")
+                Label(
+                    mounted ? settings.t("卸载", "Unmount") : settings.t("挂载", "Mount"),
+                    systemImage: mounted ? "eject" : "tray.and.arrow.down"
+                )
             }
             .disabled(viewModel.selectedPartition == nil || (viewModel.selectedPartition?.isSystemProtected ?? true))
 
             Menu {
-                Button("更改卷标") {
+                Button(settings.t("更改卷标", "Rename Volume")) {
                     if let part = viewModel.selectedPartition {
                         viewModel.activeSheet = .renameVolume(part)
                     }
                 }
                 .disabled(viewModel.selectedPartition == nil)
 
-                Button("校验文件系统 (Verify)") {
+                Button(settings.t("校验文件系统 (Verify)", "Verify File System")) {
                     if let part = viewModel.selectedPartition {
                         viewModel.verifyPartition(part)
                     }
                 }
                 .disabled(viewModel.selectedPartition == nil)
 
-                Button("修复文件系统 (Repair)") {
+                Button(settings.t("修复文件系统 (Repair)", "Repair File System")) {
                     if let part = viewModel.selectedPartition {
                         viewModel.repairPartition(part)
                     }
@@ -739,26 +774,26 @@ struct ContentView: View {
 
                 Divider()
 
-                Button("备份分区表 (.ptbak)") {
+                Button(settings.t("备份分区表 (.ptbak)", "Backup Partition Table (.ptbak)")) {
                     viewModel.backupPartitionTable()
                 }
                 .disabled(viewModel.selectedDisk == nil)
 
-                Button("重建整盘分区表 (GPT/MBR)") {
+                Button(settings.t("重建整盘分区表 (GPT/MBR)", "Rebuild Partition Table (GPT/MBR)")) {
                     if let disk = viewModel.selectedDisk {
                         viewModel.activeSheet = .eraseDisk(disk)
                     }
                 }
                 .disabled(viewModel.selectedDisk == nil || (viewModel.selectedDisk?.isSystemDisk ?? true) || (viewModel.selectedDisk?.isSynthesizedAPFS ?? true))
 
-                Button("安全擦除 / 扇区清零", role: .destructive) {
+                Button(settings.t("安全擦除 / 扇区清零", "Secure Wipe / Zero-Fill"), role: .destructive) {
                     if let disk = viewModel.selectedDisk {
                         pendingZeroDisk = disk
                     }
                 }
                 .disabled(viewModel.selectedDisk == nil || (viewModel.selectedDisk?.isSystemDisk ?? true) || (viewModel.selectedDisk?.isSynthesizedAPFS ?? true))
             } label: {
-                Label("高级工具", systemImage: "wrench.and.screwdriver")
+                Label(settings.t("高级工具", "Tools"), systemImage: "wrench.and.screwdriver")
             }
         }
     }

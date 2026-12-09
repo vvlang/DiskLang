@@ -5,6 +5,7 @@ import DiskCore
 /// DiskGenius-style "Quick Partition" (快速分区): configure 1..8 partitions in one shot.
 struct QuickPartitionSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppSettings.self) private var settings
     let viewModel: DiskViewModel
     let disk: DiskDevice
 
@@ -16,15 +17,18 @@ struct QuickPartitionSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("快速多分区方案 (\(disk.deviceIdentifier))", systemImage: "rectangle.split.3x1")
+            Label(settings.t("快速多分区方案 (\(disk.deviceIdentifier))", "Quick Multi-Partition (\(disk.deviceIdentifier))"), systemImage: "rectangle.split.3x1")
                 .font(.title3.bold())
 
-            Text("⚠️ 将重新划分整块磁盘「\(disk.mediaName)」(\(ByteFormat.string(from: disk.sizeBytes)))，原有数据会被清空。最后一个分区容量填 `R` 表示自动占用剩余空间。")
+            Text(settings.t(
+                "⚠️ 将重新划分整块磁盘「\(disk.mediaName)」(\(ByteFormat.string(from: disk.sizeBytes)))，原有数据会被清空。最后一个分区容量填 R 表示自动占用剩余空间。",
+                "⚠️ Repartitions \"\(disk.mediaName)\" (\(ByteFormat.string(from: disk.sizeBytes))) and erases all existing data. Use R on the last partition to fill remaining space."
+            ))
                 .font(.caption)
                 .foregroundStyle(.orange)
 
             HStack {
-                Picker("分区表类型:", selection: $scheme) {
+                Picker(settings.t("分区表类型:", "Scheme:"), selection: $scheme) {
                     Text("GPT (GUID)").tag(PartitionScheme.gpt)
                     Text("MBR (FDisk)").tag(PartitionScheme.mbr)
                 }
@@ -41,13 +45,19 @@ struct QuickPartitionSheet: View {
                         )
                     }
                 } label: {
-                    Label("添加分区", systemImage: "plus")
+                    Label(settings.t("添加分区", "Add Partition"), systemImage: "plus")
                 }
                 .disabled(specs.count >= 8)
             }
 
             if scheme == .gpt {
-                Label("说明：macOS 下使用 GPT 分区表时，系统会按规范在磁盘开头自动创建一个约 209.7 MB 的隐藏 EFI 分区（正常现象，不影响使用）；若 ≤ 2 TB 且仅需单个纯数据分区，可选 MBR。", systemImage: "info.circle")
+                Label(
+                    settings.t(
+                        "说明：macOS 下使用 GPT 分区表时，系统会按规范在磁盘开头自动创建一个约 209.7 MB 的隐藏 EFI 分区（正常现象，不影响使用）；若 ≤ 2 TB 且仅需单个纯数据分区，可选 MBR。",
+                        "Note: On GPT disks, macOS automatically creates a hidden ~209.7 MB EFI System Partition per UEFI spec. Choose MBR (for drives ≤ 2 TB) if you want a single partition without EFI."
+                    ),
+                    systemImage: "info.circle"
+                )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -55,7 +65,7 @@ struct QuickPartitionSheet: View {
             List {
                 ForEach($specs) { $spec in
                     HStack(spacing: 8) {
-                        TextField("卷标名", text: $spec.name)
+                        TextField(settings.t("卷标名", "Name"), text: $spec.name)
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 110)
 
@@ -66,9 +76,9 @@ struct QuickPartitionSheet: View {
                         }
                         .frame(width: 150)
 
-                        TextField("容量(如 200M/50%/R)", text: $spec.sizeSpec)
+                        TextField(settings.t("容量(200M/50%/R)", "Size (200M/50%/R)"), text: $spec.sizeSpec)
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 110)
+                            .frame(width: 115)
 
                         Spacer()
 
@@ -97,9 +107,9 @@ struct QuickPartitionSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
-                Button("执行快速分区", role: .destructive) {
-                    viewModel.runOperation(successMessage: "已完成 \(disk.deviceIdentifier) 快速分区（\(specs.count) 个分区）") {
+                Button(settings.t("取消", "Cancel")) { dismiss() }
+                Button(settings.t("执行快速分区", "Apply Partitioning"), role: .destructive) {
+                    viewModel.runOperation(successMessage: settings.t("已完成 \(disk.deviceIdentifier) 快速分区（\(specs.count) 个分区）", "Partitioned \(disk.deviceIdentifier) into \(specs.count) partitions")) {
                         try await viewModel.service.quickPartition(disk: disk, scheme: scheme, specs: specs)
                     }
                     dismiss()
@@ -116,6 +126,7 @@ struct QuickPartitionSheet: View {
 /// Modal for renaming a volume label (`diskutil rename`).
 struct RenameVolumeSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppSettings.self) private var settings
     let viewModel: DiskViewModel
     let partition: PartitionItem
 
@@ -129,11 +140,11 @@ struct RenameVolumeSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("更改卷标 (\(partition.deviceIdentifier))", systemImage: "pencil")
+            Label(settings.t("更改卷标 (\(partition.deviceIdentifier))", "Rename Volume (\(partition.deviceIdentifier))"), systemImage: "pencil")
                 .font(.title3.bold())
 
             Form {
-                TextField("新卷标名称:", text: $newName)
+                TextField(settings.t("新卷标名称:", "New Name:"), text: $newName)
             }
             .formStyle(.grouped)
 
@@ -146,9 +157,9 @@ struct RenameVolumeSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
-                Button("确认改名") {
-                    viewModel.runOperation(successMessage: "已将 \(partition.deviceIdentifier) 重命名为「\(newName)」") {
+                Button(settings.t("取消", "Cancel")) { dismiss() }
+                Button(settings.t("确认改名", "Rename")) {
+                    viewModel.runOperation(successMessage: settings.t("已将 \(partition.deviceIdentifier) 重命名为「\(newName)」", "Renamed \(partition.deviceIdentifier) to \"\(newName)\"")) {
                         try await viewModel.service.renameVolume(partition: partition, newName: newName)
                     }
                     dismiss()
@@ -165,6 +176,7 @@ struct RenameVolumeSheet: View {
 /// Modal for creating a `.dmg`/`.cdr` backup image from a disk or partition.
 struct CreateImageSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppSettings.self) private var settings
     let viewModel: DiskViewModel
     let sourceDevice: String
     let defaultName: String
@@ -182,13 +194,13 @@ struct CreateImageSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("备份为镜像文件 (\(sourceDevice))", systemImage: "externaldrive.badge.plus")
+            Label(settings.t("备份为镜像文件 (\(sourceDevice))", "Create Backup Image (\(sourceDevice))"), systemImage: "externaldrive.badge.plus")
                 .font(.title3.bold())
 
             Form {
                 HStack {
-                    TextField("保存路径:", text: $outputPath)
-                    Button("浏览…") {
+                    TextField(settings.t("保存路径:", "Output Path:"), text: $outputPath)
+                    Button(settings.t("浏览…", "Browse…")) {
                         let panel = NSSavePanel()
                         panel.nameFieldStringValue = "\(defaultName)_backup.dmg"
                         if panel.runModal() == .OK, let url = panel.url {
@@ -196,9 +208,9 @@ struct CreateImageSheet: View {
                         }
                     }
                 }
-                Picker("镜像格式:", selection: $format) {
+                Picker(settings.t("镜像格式:", "Format:"), selection: $format) {
                     ForEach(DiskImageFormat.allCases) { f in
-                        Text(f.displayName).tag(f)
+                        Text(f.rawValue).tag(f)
                     }
                 }
             }
@@ -214,9 +226,9 @@ struct CreateImageSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
-                Button("开始制作镜像") {
-                    viewModel.runOperation(successMessage: "已生成备份镜像：\(URL(fileURLWithPath: outputPath).lastPathComponent)") {
+                Button(settings.t("取消", "Cancel")) { dismiss() }
+                Button(settings.t("开始制作镜像", "Create Image")) {
+                    viewModel.runOperation(successMessage: settings.t("已生成备份镜像：\(URL(fileURLWithPath: outputPath).lastPathComponent)", "Created backup image: \(URL(fileURLWithPath: outputPath).lastPathComponent)")) {
                         try await viewModel.imagingService.createImage(
                             sourceDevice: sourceDevice,
                             outputPath: outputPath,
@@ -236,6 +248,7 @@ struct CreateImageSheet: View {
 /// Modal for cloning a source volume or `.dmg` image onto a target partition (`asr restore`).
 struct CloneVolumeSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(AppSettings.self) private var settings
     let viewModel: DiskViewModel
     let target: PartitionItem
 
@@ -243,17 +256,20 @@ struct CloneVolumeSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("克隆/还原到分区 \(target.deviceIdentifier)", systemImage: "doc.on.doc")
+            Label(settings.t("克隆/还原到分区 \(target.deviceIdentifier)", "Clone / Restore to \(target.deviceIdentifier)"), systemImage: "doc.on.doc")
                 .font(.title3.bold())
 
-            Text("⚠️ 目标分区 \(target.deviceIdentifier) (\(target.volumeName)) 将被抹掉并完整覆写为源卷或镜像内容。")
+            Text(settings.t(
+                "⚠️ 目标分区 \(target.deviceIdentifier) (\(target.volumeName)) 将被抹掉并完整覆写为源卷或镜像内容。",
+                "⚠️ Target \(target.deviceIdentifier) (\(target.volumeName)) will be erased and overwritten with the source."
+            ))
                 .font(.caption)
                 .foregroundStyle(.red)
 
             Form {
                 HStack {
-                    TextField("源卷挂载点或 .dmg 路径:", text: $sourcePath)
-                    Button("选择镜像…") {
+                    TextField(settings.t("源卷挂载点或 .dmg 路径:", "Source Volume or .dmg Path:"), text: $sourcePath)
+                    Button(settings.t("选择镜像…", "Choose…")) {
                         let panel = NSOpenPanel()
                         panel.canChooseFiles = true
                         panel.canChooseDirectories = true
@@ -267,16 +283,16 @@ struct CloneVolumeSheet: View {
 
             CommandPreviewBox(
                 command: viewModel.imagingService.previewCloneVolume(
-                    sourcePath: sourcePath.isEmpty ? "<源路径>" : sourcePath,
+                    sourcePath: sourcePath.isEmpty ? "<source>" : sourcePath,
                     targetDevice: target.deviceNode
                 ).joined(separator: " ")
             )
 
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
-                Button("开始克隆", role: .destructive) {
-                    viewModel.runOperation(successMessage: "已完成克隆到 \(target.deviceIdentifier)") {
+                Button(settings.t("取消", "Cancel")) { dismiss() }
+                Button(settings.t("开始克隆", "Start Clone"), role: .destructive) {
+                    viewModel.runOperation(successMessage: settings.t("已完成克隆到 \(target.deviceIdentifier)", "Cloned to \(target.deviceIdentifier)")) {
                         try await viewModel.imagingService.cloneVolume(
                             sourcePath: sourcePath,
                             targetPartition: target
