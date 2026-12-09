@@ -46,6 +46,12 @@ struct QuickPartitionSheet: View {
                 .disabled(specs.count >= 8)
             }
 
+            if scheme == .gpt {
+                Label("说明：macOS 下使用 GPT 分区表时，系统会按规范在磁盘开头自动创建一个约 209.7 MB 的隐藏 EFI 分区（正常现象，不影响使用）；若 ≤ 2 TB 且仅需单个纯数据分区，可选 MBR。", systemImage: "info.circle")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
             List {
                 ForEach($specs) { $spec in
                     HStack(spacing: 8) {

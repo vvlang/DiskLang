@@ -75,19 +75,35 @@ struct InspectorTabsView: View {
     private var detailsView: some View {
         ScrollView {
             if let part = viewModel.selectedPartition {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 10) {
-                    infoCell("设备标识符", part.deviceIdentifier)
-                    infoCell("块设备路径", part.deviceNode)
-                    infoCell("原始设备路径", part.rawDeviceNode)
-                    infoCell("卷标名称", part.volumeName.isEmpty ? "—" : part.volumeName)
-                    infoCell("文件系统", part.filesystemType ?? part.content)
-                    infoCell("总容量", ByteFormat.string(from: part.sizeBytes))
-                    infoCell("可用空间", part.freeBytes.map(ByteFormat.string) ?? "—")
-                    infoCell("挂载点", part.mountPoint ?? "未挂载")
-                    infoCell("系统保护", part.isSystemProtected ? "受保护 (禁止破坏性操作)" : "可操作")
-                    infoCell("分区 UUID", part.diskUUID ?? "—")
-                    infoCell("卷 UUID", part.volumeUUID ?? "—")
-                    infoCell("APFS 角色", part.apfsRoles.isEmpty ? "—" : part.apfsRoles.joined(separator: ", "))
+                VStack(alignment: .leading, spacing: 10) {
+                    if part.category == .efi {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.orange)
+                            Text("EFI 系统分区说明：这是 macOS 在创建 GPT (GUID) 分区表时按 UEFI 规范自动生成的 200 MiB（约 209.7 MB）保留分区。它在访达和 Windows 中默认隐藏且不挂载，属于正常现象，无需删除；如外置盘 ≤ 2 TB 且仅需单个纯数据分区，可改用 MBR 分区表。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.1))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 10) {
+                        infoCell("设备标识符", part.deviceIdentifier)
+                        infoCell("块设备路径", part.deviceNode)
+                        infoCell("原始设备路径", part.rawDeviceNode)
+                        infoCell("卷标名称", part.volumeName.isEmpty ? "—" : part.volumeName)
+                        infoCell("文件系统", part.filesystemType ?? part.content)
+                        infoCell("总容量", ByteFormat.string(from: part.sizeBytes))
+                        infoCell("可用空间", part.freeBytes.map(ByteFormat.string) ?? "—")
+                        infoCell("挂载点", part.mountPoint ?? "未挂载")
+                        infoCell("系统保护", part.isSystemProtected ? "受保护 (禁止破坏性操作)" : "可操作")
+                        infoCell("分区 UUID", part.diskUUID ?? "—")
+                        infoCell("卷 UUID", part.volumeUUID ?? "—")
+                        infoCell("APFS 角色", part.apfsRoles.isEmpty ? "—" : part.apfsRoles.joined(separator: ", "))
+                    }
                 }
                 .padding(12)
             } else if let disk = viewModel.selectedDisk {
