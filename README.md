@@ -75,9 +75,12 @@ open dist/DiskLang.app
 
 ---
 
-## 📄 开发者与版权
+## 📄 开发者与开源协议
 
 - **开发者**：AIYeon
 - **GitHub**：[https://github.com/vvlang/DiskLang](https://github.com/vvlang/DiskLang)
 - **版权所有**：Copyright © 2026 AIYeon. All rights reserved.
-- **开源协议**：[MIT License](LICENSE)
+- **开源协议**：[CC BY-NC-SA 4.0（署名-非商业性使用-相同方式共享 4.0 国际许可协议）](LICENSE)
+  - ✅ **必须保留署名**：任何分发或二次开发均不得去除原作者 **AIYeon** 署名与版权声明
+  - 🚫 **严禁商业用途**：未经作者书面授权，禁止用于任何商业销售、收费分发或盈利性服务
+  - 🔁 **相同方式共享**：衍生修改版本必须沿用相同协议开源

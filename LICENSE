@@ -1,21 +1,50 @@
-MIT License
+Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)
+知识共享 署名-非商业性使用-相同方式共享 4.0 国际许可协议
 
-Copyright (c) 2026 AIYeon
+Copyright © 2026 AIYeon (https://github.com/vvlang/DiskLang). All rights reserved.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+================================================================================
+中文要点说明（非法律全文替代，完整条款以 CC BY-NC-SA 4.0 国际官方文本为准）
+================================================================================
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+您可以自由地共享（在任何媒介以任何形式复制、发行本作品）及演绎（修改、转换或以本作品为基础进行创作），
+但必须严格遵守以下全部条件：
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+1. 必须保留署名（Attribution — BY）
+   - 无论源代码、编译后的二进制程序、界面「关于」信息还是文档，均必须明确保留原作者「AIYeon」的署名、
+     原始项目名称「DiskLang」、版权声明及原始仓库链接（https://github.com/vvlang/DiskLang）。
+   - 严禁去除、隐藏或篡改作者署名及版权声明。
+
+2. 禁止商业用途（NonCommercial — NC）
+   - 未经版权所有者 AIYeon 事先书面许可，严禁将本软件、源代码或其任何衍生作品用于任何商业用途，
+     包括但不限于：商业售卖、付费下载、软件捆绑盈利、SaaS/商业技术服务、企业内部商业产品集成等。
+   - 如需商业授权，请联系作者 AIYeon。
+
+3. 相同方式共享（ShareAlike — SA）
+   - 如果您修改、转换或基于本项目进行二次开发，您必须采用与本协议相同的 CC BY-NC-SA 4.0 协议分发您的作品。
+
+================================================================================
+English Summary & Official Reference
+================================================================================
+
+This work ("DiskLang") by AIYeon is licensed under the Creative Commons
+Attribution-NonCommercial-ShareAlike 4.0 International License.
+
+Under the following terms:
+- Attribution (BY): You MUST give appropriate credit to the original author (AIYeon),
+  retain all copyright notices and attribution in source code, binaries, UI, and
+  documentation, provide a link to the license and original repository, and indicate
+  if changes were made. Removal or alteration of author attribution is strictly prohibited.
+- NonCommercial (NC): You may NOT use the material, source code, or compiled binaries
+  for commercial purposes without prior written permission from AIYeon.
+- ShareAlike (SA): If you remix, transform, or build upon the material, you must
+  distribute your contributions under the same license as the original.
+
+Full Legal Code:
+https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
+
+NO WARRANTY:
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHOR (AIYeon) BE
+LIABLE FOR ANY CLAIM, DAMAGES, OR DATA LOSS ARISING FROM THE USE OF THIS SOFTWARE.
