@@ -31,8 +31,8 @@ struct DiskLangApp: App {
                     NSApplication.shared.orderFrontStandardAboutPanel(
                         options: [
                             .applicationName: "DiskLang",
-                            .applicationVersion: "0.1.0",
-                            .version: "1",
+                            .applicationVersion: "0.2.0",
+                            .version: "2",
                             .credits: NSAttributedString(
                                 string: settings.t(
                                     "macOS 硬盘分区管理、数据恢复、坏道诊断与磁盘基准测试工具\n开发者：AIYeon",

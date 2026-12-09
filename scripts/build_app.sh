@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_NAME="DiskLang"
 BUNDLE_ID="com.aiyeon.disklang"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 BUILD_DIR="${BUILD_DIR:-.build/release}"
 OUT_APP="dist/${APP_NAME}.app"
 DMG_NAME="${APP_NAME}-${VERSION}-macOS-$(uname -m).dmg"
