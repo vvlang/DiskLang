@@ -15,8 +15,8 @@ permissions:
   contents: write
 
 jobs:
-  test:
-    name: Run Swift Unit Tests
+  build-dmg:
+    name: Test, Build & Publish DiskLang DMG
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -24,14 +24,6 @@ jobs:
 
       - name: Run unit tests
         run: swift test
-
-  build-dmg:
-    name: Build & Publish DiskLang DMG
-    needs: test
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
 
       - name: Determine version
         id: meta
