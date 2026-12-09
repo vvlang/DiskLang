@@ -17,7 +17,7 @@ permissions:
 jobs:
   build-dmg:
     name: Test, Build & Publish DiskLang DMG
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
