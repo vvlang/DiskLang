@@ -75,6 +75,7 @@ public final class DiskViewModel {
     private let agingTester = DiskAgingTester()
 
     public var workspaceMode: WorkspaceMode = .partitions
+    public var isDemoMode = false
     public var disks: [DiskDevice] = []
     public var selectedDiskID: String?
     public var selectedPartitionID: String?
@@ -153,6 +154,7 @@ public final class DiskViewModel {
     }
 
     public func startMonitoring() {
+        guard !isDemoMode else { return }
         monitor.start { [weak self] in
             Task { @MainActor in
                 await self?.refreshDisks()

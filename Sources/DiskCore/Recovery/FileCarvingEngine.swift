@@ -71,6 +71,14 @@ public struct CarvedFileHit: Identifiable, Hashable, Sendable {
     public var suggestedFileName: String {
         String(format: "recovered_LBA%llu_%08llX.%@", startLBA, startOffset, type.fileExtension)
     }
+
+    public init(type: CarvableFileType, startOffset: UInt64, startLBA: UInt64, estimatedSize: Int, headerPreviewHex: String) {
+        self.type = type
+        self.startOffset = startOffset
+        self.startLBA = startLBA
+        self.estimatedSize = estimatedSize
+        self.headerPreviewHex = headerPreviewHex
+    }
 }
 
 /// Streaming signature-based file carving engine.

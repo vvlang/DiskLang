@@ -14,6 +14,22 @@
 
 ---
 
+## 📸 软件截图
+
+### 1. 磁盘与分区管理（彩色分区布局条 + 右键菜单 + GPT / 扇区检查器）
+![DiskLang 分区管理](Assets/screenshots/01-partitions.png)
+
+### 2. 数据恢复（文件签名雕刻恢复 & 丢失分区扫描）
+![DiskLang 数据恢复](Assets/screenshots/02-recovery.png)
+
+### 3. 坏道检测与表面测速网格（& S.M.A.R.T. 健康监测）
+![DiskLang 坏道与 S.M.A.R.T. 诊断](Assets/screenshots/03-diagnostics.png)
+
+### 4. 磁盘测试（顺序 / 4KB~4MB 十一档梯级 / 4K QD1 & QD32 / 扩容检测 / 老化测试）
+![DiskLang 磁盘测试](Assets/screenshots/04-disk-test.png)
+
+---
+
 ## ✨ 核心功能
 
 1. **🗂 磁盘与分区管理（仿 DiskGenius 交互）**

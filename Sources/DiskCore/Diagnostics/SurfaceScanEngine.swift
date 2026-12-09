@@ -37,6 +37,17 @@ public struct SurfaceScanSummary: Sendable {
     public let slowCount: Int
     public let badCount: Int
     public let averageSpeedMBps: Double
+
+    public init(totalBlocks: Int, scannedBlocks: Int, excellentCount: Int, goodCount: Int, normalCount: Int, slowCount: Int, badCount: Int, averageSpeedMBps: Double) {
+        self.totalBlocks = totalBlocks
+        self.scannedBlocks = scannedBlocks
+        self.excellentCount = excellentCount
+        self.goodCount = goodCount
+        self.normalCount = normalCount
+        self.slowCount = slowCount
+        self.badCount = badCount
+        self.averageSpeedMBps = averageSpeedMBps
+    }
 }
 
 /// Sequential surface & bad-sector scanner (DiskGenius "坏道检测与修复").

@@ -233,6 +233,7 @@ struct ContentView: View {
                 DiskTestView(viewModel: viewModel)
             }
         }
+        .background(Color(nsColor: .windowBackgroundColor))
         .overlay {
             if viewModel.isOperating {
                 ZStack {

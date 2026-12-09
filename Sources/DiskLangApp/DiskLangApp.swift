@@ -4,6 +4,12 @@ import AppKit
 @main
 struct DiskLangApp: App {
     init() {
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--render-screenshots"), idx + 1 < args.count {
+            NSApplication.shared.setActivationPolicy(.accessory)
+            DemoScreenshotRenderer.renderAll(to: args[idx + 1])
+            Foundation.exit(0)
+        }
         // Ensure the app appears in the Dock and can receive focus when launched via `swift run`.
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
