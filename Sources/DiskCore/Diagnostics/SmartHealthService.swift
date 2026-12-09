@@ -119,7 +119,7 @@ public final class SmartHealthService: Sendable {
         var healthScore: Int?
         var source = "macOS diskutil"
 
-        // 2. Native IOKit IONVMeSMARTInterface (full 512-byte NVMe SMART log, zero external dependencies!)
+        // 2. Native IOKit IONVMeSMARTInterface + USB/SCSI descriptors + IOBlockStorageDriver statistics
         if !disk.isVirtual {
             let bridgeRes = physicalID.withCString { cStr in
                 diskcraft_read_nvme_smart(cStr)
@@ -148,6 +148,64 @@ public final class SmartHealthService: Sendable {
 
                     attributes.append(contentsOf: Self.buildNVMeAttributeRows(nvme))
                 }
+            }
+
+            // Append USB Bridge / Chipset Identification & SCSI Inquiry when available (crucial for USB SSD enclosures!)
+            if bridgeRes.hasUSBInfo {
+                if !bridgeRes.success {
+                    source = "macOS IOKit (USB 描述符 + 实时 I/O 统计)"
+                }
+                let vidHex = String(format: "0x%04X", bridgeRes.usbVendorID)
+                let pidHex = String(format: "0x%04X", bridgeRes.usbProductID)
+                let bridgeChip = Self.identifyUSBBridgeChip(vid: bridgeRes.usbVendorID, pid: bridgeRes.usbProductID)
+                let usbVendor = Self.cString(from: bridgeRes.usbVendorName)
+                let usbProduct = Self.cString(from: bridgeRes.usbProductName)
+                let usbSerial = Self.cString(from: bridgeRes.usbSerialNumber)
+                let scsiVendor = Self.cString(from: bridgeRes.scsiVendor)
+                let scsiProduct = Self.cString(from: bridgeRes.scsiProduct)
+                let scsiRev = Self.cString(from: bridgeRes.scsiRevision)
+
+                if !usbProduct.isEmpty && (model == "SSD" || model.isEmpty) {
+                    model = usbProduct
+                }
+                if serial == nil && !usbSerial.isEmpty {
+                    serial = usbSerial
+                }
+                if firmware == nil && !scsiRev.isEmpty {
+                    firmware = scsiRev
+                }
+
+                attributes.append(SmartAttributeItem(code: "USB", name: "USB VID / PID", value: "\(vidHex) / \(pidHex)", rawValue: "\(vidHex):\(pidHex)"))
+                attributes.append(SmartAttributeItem(code: "USB", name: "USB 桥接主控识别", value: bridgeChip, rawValue: String(format: "bcd 0x%04X", bridgeRes.usbBcdDevice)))
+                attributes.append(SmartAttributeItem(code: "USB", name: "USB 协商连接速率", value: Self.usbSpeedLabel(bridgeRes.usbSpeed), rawValue: "Speed #\(bridgeRes.usbSpeed)"))
+                if !usbVendor.isEmpty || !usbProduct.isEmpty {
+                    attributes.append(SmartAttributeItem(code: "USB", name: "USB 厂商 / 产品名", value: "\(usbVendor.isEmpty ? "-" : usbVendor) / \(usbProduct.isEmpty ? "-" : usbProduct)", rawValue: usbSerial.isEmpty ? "—" : usbSerial))
+                }
+                if !scsiVendor.isEmpty || !scsiProduct.isEmpty {
+                    attributes.append(SmartAttributeItem(code: "SCSI", name: "SCSI Inquiry 信息", value: "\(scsiVendor) \(scsiProduct)".trimmingCharacters(in: .whitespaces), rawValue: scsiRev.isEmpty ? "—" : "Rev \(scsiRev)"))
+                }
+            }
+
+            // Append live IOBlockStorageDriver I/O telemetry (read/write bytes, ops, errors, retries)
+            if bridgeRes.hasIOStats {
+                if totalRead == nil { totalRead = bridgeRes.bytesRead }
+                if totalWritten == nil { totalWritten = bridgeRes.bytesWritten }
+                let totalErrors = Int(min(bridgeRes.errorsRead + bridgeRes.errorsWritten, UInt64(Int.max)))
+                if mediaErrors == nil { mediaErrors = totalErrors }
+
+                attributes.append(SmartAttributeItem(
+                    code: "I/O",
+                    name: "本次连接累计读取 / 写入",
+                    value: "读 \(ByteFormat.string(from: bridgeRes.bytesRead)) · 写 \(ByteFormat.string(from: bridgeRes.bytesWritten))",
+                    rawValue: "\(bridgeRes.opsRead)R / \(bridgeRes.opsWritten)W"
+                ))
+                attributes.append(SmartAttributeItem(
+                    code: "I/O",
+                    name: "实时 I/O 读写错误 / 重试计数",
+                    value: "错误 \(bridgeRes.errorsRead + bridgeRes.errorsWritten) · 重试 \(bridgeRes.retriesRead + bridgeRes.retriesWritten)",
+                    rawValue: "E:\(bridgeRes.errorsRead)/\(bridgeRes.errorsWritten) R:\(bridgeRes.retriesRead)/\(bridgeRes.retriesWritten)",
+                    status: (bridgeRes.errorsRead + bridgeRes.errorsWritten) > 0 ? "异常" : "正常"
+                ))
             }
         }
 
@@ -503,6 +561,39 @@ public final class SmartHealthService: Sendable {
         let lo = UInt64(readUInt32LE(data, offset: offset))
         let hi = UInt64(readUInt32LE(data, offset: offset + 4))
         return lo | (hi << 32)
+    }
+
+    private static func identifyUSBBridgeChip(vid: UInt16, pid: UInt16) -> String {
+        switch (vid, pid) {
+        case (0x0BDA, 0x9210): return "Realtek RTL9210 / RTL9210B (USB 3.2 NVMe/SATA)"
+        case (0x0BDA, 0x9220): return "Realtek RTL9220DP (USB 3.2 Gen2x2 NVMe)"
+        case (0x174C, 0x2362): return "ASMedia ASM2362 (USB 3.2 Gen2 NVMe)"
+        case (0x174C, 0x2364): return "ASMedia ASM2364 (USB 3.2 Gen2x2 NVMe)"
+        case (0x174C, 0x2464): return "ASMedia ASM2464PD (USB4 / 雷电 NVMe)"
+        case (0x174C, 0x55AA): return "ASMedia ASM1153E / ASM1051E (USB-SATA)"
+        case (0x152D, 0x0583): return "JMicron JMS583 (USB 3.2 Gen2 NVMe)"
+        case (0x152D, 0x0578), (0x152D, 0x1576): return "JMicron JMS578 (USB 3.0 SATA)"
+        case (0x2109, 0x0715), (0x2109, 0x0716): return "VIA Labs VL715 / VL716 (USB-SATA)"
+        case (0x04E8, _): return "Samsung 原厂移动固态主控 (VID 0x04E8)"
+        case (0x0781, _): return "SanDisk / WD 原厂移动固态主控 (VID 0x0781)"
+        case (0x1058, _): return "Western Digital 原厂桥接芯片 (VID 0x1058)"
+        case (0x0BDA, _): return "Realtek USB 存储桥接主控 (VID 0x0BDA)"
+        case (0x174C, _): return "ASMedia USB 存储桥接主控 (VID 0x174C)"
+        case (0x152D, _): return "JMicron USB 存储桥接主控 (VID 0x152D)"
+        default: return String(format: "通用 USB 大容量存储桥接 (VID 0x%04X / PID 0x%04X)", vid, pid)
+        }
+    }
+
+    private static func usbSpeedLabel(_ speed: UInt32) -> String {
+        switch speed {
+        case 0: return "USB 1.0 Low Speed (1.5 Mbps)"
+        case 1: return "USB 1.1 Full Speed (12 Mbps)"
+        case 2: return "USB 2.0 High Speed (480 Mbps)"
+        case 3: return "USB 3.0 / 3.2 Gen 1 (5 Gbps)"
+        case 4: return "USB 3.2 Gen 2 (10 Gbps)"
+        case 5: return "USB 3.2 Gen 2x2 (20 Gbps)"
+        default: return "USB (Speed Code \(speed))"
+        }
     }
 
     private static func cString<T>(from tuple: T) -> String {

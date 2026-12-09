@@ -217,8 +217,8 @@ struct DiagnosticsView: View {
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                if report.dataSource == "macOS diskutil" {
-                    Text("提示：内置 NVMe SSD 会通过 Apple IOKit 原生直读全部 18+ 项 S.M.A.R.T. 指标；部分外置 USB 移动硬盘盒受桥接芯片限制，如需尝试透传可安装 `brew install smartmontools`。")
+                if !report.dataSource.contains("IONVMeSMARTInterface") {
+                    Text("说明：macOS 内核 IOUSBMassStorageDriver 屏蔽了普通 USB 硬盘盒的 S.M.A.R.T. (SNT/SAT) 透传，因此无法读取内部 SSD 的温度与寿命；已为你展示 USB 桥接主控、协商速率、SCSI 信息与实时 I/O 错误统计。如需读取外置盘完整 S.M.A.R.T.，请使用雷电 3/4 / USB4 (PCIe 隧道) 硬盘盒，或在 Windows/Linux 下通过 smartctl 读取。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

@@ -5,7 +5,6 @@
 #include <string.h>
 #include <stdio.h>
 
-// Apple IOKit NVMeSMARTLib UUIDs
 #define kDiskLangNVMeSMARTUserClientTypeID CFUUIDGetConstantUUIDWithBytes(NULL, \
     0xAA, 0x0F, 0xA6, 0xF9, 0xC2, 0xD6, 0x45, 0x7F, \
     0xB1, 0x0B, 0x59, 0xA1, 0x32, 0x53, 0x29, 0x2F)
@@ -37,6 +36,94 @@ static void copy_cfstring_prop(io_registry_entry_t entry, CFStringRef key, char 
         CFStringGetCString((CFStringRef)ref, dst, (CFIndex)dstSize, kCFStringEncodingUTF8);
     }
     CFRelease(ref);
+}
+
+static bool read_cfnumber_u64(io_registry_entry_t entry, CFStringRef key, uint64_t *outVal) {
+    CFTypeRef ref = IORegistryEntrySearchCFProperty(
+        entry,
+        kIOServicePlane,
+        key,
+        kCFAllocatorDefault,
+        kIORegistryIterateRecursively | kIORegistryIterateParents
+    );
+    if (!ref) return false;
+    bool ok = false;
+    if (CFGetTypeID(ref) == CFNumberGetTypeID()) {
+        int64_t v = 0;
+        if (CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt64Type, &v) && v >= 0) {
+            *outVal = (uint64_t)v;
+            ok = true;
+        }
+    }
+    CFRelease(ref);
+    return ok;
+}
+
+static uint64_t dict_u64(CFDictionaryRef dict, CFStringRef key) {
+    CFTypeRef val = CFDictionaryGetValue(dict, key);
+    if (!val || CFGetTypeID(val) != CFNumberGetTypeID()) return 0;
+    int64_t v = 0;
+    if (CFNumberGetValue((CFNumberRef)val, kCFNumberSInt64Type, &v) && v >= 0) {
+        return (uint64_t)v;
+    }
+    return 0;
+}
+
+static void populate_usb_and_io_stats(io_registry_entry_t media, NVMeSMARTBridgeResult *out) {
+    // 1. USB & SCSI descriptors via parent search
+    uint64_t vid = 0, pid = 0, bcd = 0, spd = 0;
+    if (read_cfnumber_u64(media, CFSTR("idVendor"), &vid) &&
+        read_cfnumber_u64(media, CFSTR("idProduct"), &pid)) {
+        out->hasUSBInfo = true;
+        out->usbVendorID = (uint16_t)vid;
+        out->usbProductID = (uint16_t)pid;
+        if (read_cfnumber_u64(media, CFSTR("bcdDevice"), &bcd)) {
+            out->usbBcdDevice = (uint16_t)bcd;
+        }
+        if (read_cfnumber_u64(media, CFSTR("USBSpeed"), &spd)) {
+            out->usbSpeed = (uint32_t)spd;
+        }
+        copy_cfstring_prop(media, CFSTR("USB Vendor Name"), out->usbVendorName, sizeof(out->usbVendorName));
+        copy_cfstring_prop(media, CFSTR("kUSBVendorString"), out->usbVendorName, sizeof(out->usbVendorName));
+        copy_cfstring_prop(media, CFSTR("USB Product Name"), out->usbProductName, sizeof(out->usbProductName));
+        copy_cfstring_prop(media, CFSTR("kUSBProductString"), out->usbProductName, sizeof(out->usbProductName));
+        copy_cfstring_prop(media, CFSTR("USB Serial Number"), out->usbSerialNumber, sizeof(out->usbSerialNumber));
+        copy_cfstring_prop(media, CFSTR("kUSBSerialNumberString"), out->usbSerialNumber, sizeof(out->usbSerialNumber));
+    }
+
+    copy_cfstring_prop(media, CFSTR("Vendor Identification"), out->scsiVendor, sizeof(out->scsiVendor));
+    copy_cfstring_prop(media, CFSTR("Product Identification"), out->scsiProduct, sizeof(out->scsiProduct));
+    copy_cfstring_prop(media, CFSTR("Product Revision Level"), out->scsiRevision, sizeof(out->scsiRevision));
+
+    // 2. IOBlockStorageDriver Statistics dictionary (walk parent chain)
+    io_registry_entry_t cur = media;
+    IOObjectRetain(cur);
+    for (int depth = 0; depth < 6 && cur != IO_OBJECT_NULL; depth++) {
+        CFTypeRef statsRef = IORegistryEntryCreateCFProperty(cur, CFSTR("Statistics"), kCFAllocatorDefault, 0);
+        if (statsRef) {
+            if (CFGetTypeID(statsRef) == CFDictionaryGetTypeID()) {
+                CFDictionaryRef d = (CFDictionaryRef)statsRef;
+                out->hasIOStats = true;
+                out->bytesRead = dict_u64(d, CFSTR("Bytes (Read)"));
+                out->bytesWritten = dict_u64(d, CFSTR("Bytes (Write)"));
+                out->opsRead = dict_u64(d, CFSTR("Operations (Read)"));
+                out->opsWritten = dict_u64(d, CFSTR("Operations (Write)"));
+                out->errorsRead = dict_u64(d, CFSTR("Errors (Read)"));
+                out->errorsWritten = dict_u64(d, CFSTR("Errors (Write)"));
+                out->retriesRead = dict_u64(d, CFSTR("Retries (Read)"));
+                out->retriesWritten = dict_u64(d, CFSTR("Retries (Write)"));
+                CFRelease(statsRef);
+                IOObjectRelease(cur);
+                return;
+            }
+            CFRelease(statsRef);
+        }
+        io_registry_entry_t parent = IO_OBJECT_NULL;
+        kern_return_t pr = IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent);
+        IOObjectRelease(cur);
+        if (pr != KERN_SUCCESS) break;
+        cur = parent;
+    }
 }
 
 static bool try_read_smart_from_service(io_service_t service, NVMeSMARTBridgeResult *out) {
@@ -89,7 +176,6 @@ NVMeSMARTBridgeResult diskcraft_read_nvme_smart(const char *bsdName) {
 
     snprintf(result.matchedBSDName, sizeof(result.matchedBSDName), "%s", bsdName);
 
-    // 1. Find the exact IOMedia node for bsdName (e.g. "disk0")
     CFMutableDictionaryRef matching = IOBSDNameMatching(kIOMainPortDefault, 0, bsdName);
     if (!matching) {
         snprintf(result.errorMessage, sizeof(result.errorMessage), "IOBSDNameMatching failed for %s", bsdName);
@@ -102,7 +188,10 @@ NVMeSMARTBridgeResult diskcraft_read_nvme_smart(const char *bsdName) {
         return result;
     }
 
-    // Walk up the IOService parent chain looking for a service with "NVMe SMART Capable"
+    // Always collect USB/SCSI descriptors and IOBlockStorageDriver live I/O statistics!
+    populate_usb_and_io_stats(media, &result);
+
+    // Walk up the IOService parent chain looking for NVMe SMART interface
     io_registry_entry_t current = media;
     IOObjectRetain(current);
 
@@ -123,7 +212,6 @@ NVMeSMARTBridgeResult diskcraft_read_nvme_smart(const char *bsdName) {
             }
         }
 
-        // Also try direct plugin instantiation on NVMe controller/device nodes
         if (IOObjectConformsTo(current, "IONVMeController") ||
             IOObjectConformsTo(current, "IONVMeBlockStorageDevice") ||
             IOObjectConformsTo(current, "AppleANS3NVMeController")) {
@@ -146,7 +234,7 @@ NVMeSMARTBridgeResult diskcraft_read_nvme_smart(const char *bsdName) {
 
     if (result.errorMessage[0] == '\0') {
         snprintf(result.errorMessage, sizeof(result.errorMessage),
-                 "设备 %s 未暴露原生 NVMe SMART 接口（可能是虚拟盘、SATA 或未透传 SMART 的 USB 桥接盒）", bsdName);
+                 "设备 %s 未暴露原生 NVMe SMART 接口（macOS IOUSBMassStorageDriver 屏蔽了普通 USB 硬盘盒的 S.M.A.R.T. 透传）", bsdName);
     }
     return result;
 }
