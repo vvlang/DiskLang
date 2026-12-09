@@ -344,4 +344,43 @@ struct DiskCoreTests {
         #expect(md.contains("DiskLang"))
         #expect(md.contains("AIYeon"))
     }
+
+    @Test("Decode full 512-byte NVMe SMART Log Page 0x02")
+    func decodeNVMeSMARTLog() throws {
+        var log = Data(count: 512)
+        log[0] = 0x00 // no critical warning
+        // Temperature = 312 K (39 C)
+        log[1] = UInt8(312 & 0xFF); log[2] = UInt8(312 >> 8)
+        log[3] = 100 // available spare 100%
+        log[4] = 10  // spare threshold 10%
+        log[5] = 4   // percentage used 4%
+        // Data units read = 20_000_000 (~10.24 TB) at offset 32
+        let readUnits: UInt64 = 20_000_000
+        for i in 0..<8 { log[32 + i] = UInt8((readUnits >> (i * 8)) & 0xFF) }
+        // Data units written = 10_000_000 (~5.12 TB) at offset 48
+        let writeUnits: UInt64 = 10_000_000
+        for i in 0..<8 { log[48 + i] = UInt8((writeUnits >> (i * 8)) & 0xFF) }
+        // Power cycles = 120 at offset 112
+        log[112] = 120
+        // Power-on hours = 1500 at offset 128
+        log[128] = UInt8(1500 & 0xFF); log[129] = UInt8(1500 >> 8)
+        // Unsafe shutdowns = 5 at offset 144
+        log[144] = 5
+        // Temperature sensor 1 = 315 K (42 C) at offset 200
+        log[200] = UInt8(315 & 0xFF); log[201] = UInt8(315 >> 8)
+
+        let decoded = try #require(SmartHealthService.parseNVMeSMARTLog(log))
+        #expect(decoded.compositeTempC == 39)
+        #expect(decoded.availableSparePct == 100)
+        #expect(decoded.percentageUsed == 4)
+        #expect(decoded.remainingLifePct == 96)
+        #expect(decoded.totalBytesWritten == 10_000_000 * 512_000)
+        #expect(decoded.powerCycles == 120)
+        #expect(decoded.powerOnHours == 1500)
+        #expect(decoded.unsafeShutdowns == 5)
+        #expect(decoded.temperatureSensorsC == [42])
+
+        let rows = SmartHealthService.buildNVMeAttributeRows(decoded)
+        #expect(rows.count == 18)
+    }
 }

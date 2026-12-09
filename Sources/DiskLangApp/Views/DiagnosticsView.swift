@@ -142,30 +142,45 @@ struct DiagnosticsView: View {
             }
 
             if viewModel.isLoadingSmart {
-                ProgressView("正在读取 S.M.A.R.T. 健康信息…")
+                ProgressView("正在通过 IOKit 读取完整 S.M.A.R.T. 健康信息…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let report = viewModel.smartReport {
-                HStack(spacing: 14) {
-                    Image(systemName: report.isHealthy ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                        .font(.largeTitle)
-                        .foregroundStyle(report.isHealthy ? .green : .red)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("\(report.modelName) (\(report.deviceIdentifier))")
-                            .font(.headline)
-                        Text("健康评估：\(report.overallStatus)")
-                            .font(.subheadline)
+                // Header card + KPI summary
+                VStack(spacing: 10) {
+                    HStack(spacing: 14) {
+                        Image(systemName: report.isHealthy ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                            .font(.largeTitle)
                             .foregroundStyle(report.isHealthy ? .green : .red)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("\(report.modelName) (\(report.physicalDiskIdentifier))")
+                                .font(.headline)
+                            HStack(spacing: 10) {
+                                Text("健康状态：\(report.overallStatus)")
+                                    .foregroundStyle(report.isHealthy ? .green : .red)
+                                if let fw = report.firmwareRevision {
+                                    Text("固件：\(fw)").foregroundStyle(.secondary)
+                                }
+                                if let sn = report.serialNumber {
+                                    Text("S/N：\(sn)").foregroundStyle(.secondary)
+                                }
+                            }
+                            .font(.caption)
+                        }
+                        Spacer()
+                        if let score = report.healthScorePct {
+                            statPill("剩余健康度", "\(score)%", score >= 80 ? .green : (score >= 50 ? .orange : .red))
+                        }
                     }
-                    Spacer()
-                    if let temp = report.temperatureC {
-                        statPill("温度", "\(temp) °C", temp > 65 ? .orange : .blue)
-                    }
-                    if let hours = report.powerOnHours {
-                        statPill("通电时长", "\(hours) h", .primary)
-                    }
-                    if let used = report.percentageUsed {
-                        statPill("寿命损耗", "\(used)%", used > 85 ? .red : .green)
+
+                    // Rich NVMe KPI Strip
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        smartMetricTile("当前温度", report.temperatureC.map { "\($0) °C" } ?? "—", (report.temperatureC ?? 0) > 65 ? .orange : .blue)
+                        smartMetricTile("累计写入 (TBW)", report.totalBytesWritten.map(ByteFormat.string) ?? "—", .indigo)
+                        smartMetricTile("累计读取 (TBR)", report.totalBytesRead.map(ByteFormat.string) ?? "—", .teal)
+                        smartMetricTile("通电时长", report.powerOnHours.map { "\($0) h" } ?? "—", .primary)
+                        smartMetricTile("通电 / 异常断电", report.powerCycles != nil ? "\(report.powerCycles!) / \(report.unsafeShutdowns ?? 0)" : "—", .primary)
+                        smartMetricTile("介质错误", report.mediaErrors.map { "\($0)" } ?? "—", (report.mediaErrors ?? 0) > 0 ? .red : .green)
                     }
                 }
                 .padding(12)
@@ -173,29 +188,43 @@ struct DiagnosticsView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 Table(report.attributes) {
-                    TableColumn("健康指标") { attr in
+                    TableColumn("ID") { attr in
+                        Text(attr.code).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                    }
+                    .width(min: 48, ideal: 56)
+
+                    TableColumn("S.M.A.R.T. 健康指标") { attr in
                         Text(attr.name).font(.caption.bold())
                     }
-                    TableColumn("当前数值") { attr in
+                    .width(min: 200, ideal: 260)
+
+                    TableColumn("解析数值") { attr in
                         Text(attr.value).font(.system(.caption, design: .monospaced))
                     }
+                    .width(min: 140, ideal: 200)
+
+                    TableColumn("原始值 (Raw)") { attr in
+                        Text(attr.rawValue).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
+                    }
+                    .width(min: 95, ideal: 120)
+
                     TableColumn("状态") { attr in
                         Text(attr.status)
-                            .font(.caption)
-                            .foregroundStyle(attr.status == "正常" || attr.status == "健康" ? .green : .orange)
+                            .font(.caption.bold())
+                            .foregroundStyle(attr.status == "正常" || attr.status == "健康" ? .green : (attr.status == "异常" ? .red : .orange))
                     }
-                    .width(min: 70, ideal: 90)
+                    .width(min: 55, ideal: 70)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 if report.dataSource == "macOS diskutil" {
-                    Text("提示：安装 Homebrew 工具 `brew install smartmontools` 后，DiskLang 将自动读取更完整的 NVMe/SATA 温度、通电时长、SSD 寿命损耗与坏块计数。")
+                    Text("提示：内置 NVMe SSD 会通过 Apple IOKit 原生直读全部 18+ 项 S.M.A.R.T. 指标；部分外置 USB 移动硬盘盒受桥接芯片限制，如需尝试透传可安装 `brew install smartmontools`。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             } else {
                 ContentUnavailableView(
-                    "点击「刷新 S.M.A.R.T. 状态」读取硬盘健康报告",
+                    "点击「刷新 S.M.A.R.T. 状态」读取完整硬盘健康报告",
                     systemImage: "heart.text.square"
                 )
             }
@@ -225,5 +254,16 @@ struct DiagnosticsView: View {
             Text(label).font(.caption2).foregroundStyle(.secondary)
             Text(value).font(.subheadline.bold().monospacedDigit()).foregroundStyle(color)
         }
+    }
+
+    private func smartMetricTile(_ label: String, _ value: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            Text(value).font(.caption.bold().monospacedDigit()).foregroundStyle(color).lineLimit(1)
+        }
+        .padding(7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .textBackgroundColor).opacity(0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }

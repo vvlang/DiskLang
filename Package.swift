@@ -12,7 +12,17 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CSMARTBridge",
+            path: "Sources/CSMARTBridge",
+            publicHeadersPath: "include",
+            linkerSettings: [
+                .linkedFramework("IOKit"),
+                .linkedFramework("CoreFoundation")
+            ]
+        ),
+        .target(
             name: "DiskCore",
+            dependencies: ["CSMARTBridge"],
             path: "Sources/DiskCore",
             linkerSettings: [
                 .linkedFramework("DiskArbitration"),

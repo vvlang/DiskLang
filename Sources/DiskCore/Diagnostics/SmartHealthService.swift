@@ -1,33 +1,79 @@
 import Foundation
+import CSMARTBridge
 
 public struct SmartAttributeItem: Identifiable, Sendable {
     public let id = UUID()
+    public let code: String
     public let name: String
     public let value: String
+    public let rawValue: String
     public let status: String
 
-    public init(name: String, value: String, status: String = "正常") {
+    public init(code: String = "—", name: String, value: String, rawValue: String = "—", status: String = "正常") {
+        self.code = code
         self.name = name
         self.value = value
+        self.rawValue = rawValue
         self.status = status
     }
 }
 
+/// Complete decoded 512-byte NVMe SMART / Health Information Log (Log Page 0x02).
+public struct NVMeSMARTDecoded: Sendable {
+    public let criticalWarning: UInt8
+    public let criticalWarningText: String
+    public let compositeTempC: Int
+    public let availableSparePct: Int
+    public let availableSpareThresholdPct: Int
+    public let percentageUsed: Int
+    public let dataUnitsRead: UInt64
+    public let dataUnitsWritten: UInt64
+    public let hostReadCommands: UInt64
+    public let hostWriteCommands: UInt64
+    public let controllerBusyMinutes: UInt64
+    public let powerCycles: UInt64
+    public let powerOnHours: UInt64
+    public let unsafeShutdowns: UInt64
+    public let mediaErrors: UInt64
+    public let errorLogEntries: UInt64
+    public let warningTempMinutes: UInt32
+    public let criticalTempMinutes: UInt32
+    public let temperatureSensorsC: [Int]
+
+    /// NVMe spec: 1 data unit = 1000 × 512 bytes = 512,000 bytes.
+    public var totalBytesRead: UInt64 { dataUnitsRead.multipliedReportingOverflow(by: 512_000).partialValue }
+    public var totalBytesWritten: UInt64 { dataUnitsWritten.multipliedReportingOverflow(by: 512_000).partialValue }
+    public var remainingLifePct: Int { max(0, 100 - percentageUsed) }
+}
+
 public struct SmartHealthReport: Sendable {
     public let deviceIdentifier: String
+    public let physicalDiskIdentifier: String
     public let modelName: String
-    public let overallStatus: String     // e.g. "Verified", "Failing", "Not Supported"
+    public let serialNumber: String?
+    public let firmwareRevision: String?
+    public let overallStatus: String
     public let isHealthy: Bool
     public let isSolidState: Bool?
+    public let healthScorePct: Int?
     public let temperatureC: Int?
     public let powerOnHours: Int?
+    public let powerCycles: Int?
+    public let unsafeShutdowns: Int?
     public let percentageUsed: Int?
+    public let availableSparePct: Int?
+    public let totalBytesWritten: UInt64?
+    public let totalBytesRead: UInt64?
     public let mediaErrors: Int?
-    public let dataSource: String        // "diskutil" or "diskutil + smartctl"
+    public let dataSource: String
     public let attributes: [SmartAttributeItem]
 }
 
-/// Fetches S.M.A.R.T. health info via macOS `diskutil` and optionally enriches with `smartctl` (smartmontools) if installed.
+/// Fetches full macOS S.M.A.R.T. health telemetry using:
+/// 1. Native Apple IOKit `IONVMeSMARTInterface` (`CSMARTBridge`) — full 512-byte NVMe Log Page 0x02 (zero external tools!)
+/// 2. Automatic APFS synthesized container -> backing physical disk resolution (`disk3` -> `disk0`)
+/// 3. macOS `diskutil info -plist` metadata
+/// 4. Optional `smartctl -j -a` enrichment for external SATA / USB-NVMe bridge enclosures
 public final class SmartHealthService: Sendable {
     private let runner: CommandRunner
 
@@ -49,31 +95,67 @@ public final class SmartHealthService: Sendable {
             format: nil
         ) as? [String: Any]) ?? [:]
 
+        // Resolve physical backing disk when user selects an APFS synthesized container (e.g. disk3 -> disk0)
+        let physicalID = resolvePhysicalDiskID(disk: disk, infoDict: dict)
+
         let smartStatus = (dict["SMARTStatus"] as? String) ?? "Not Supported"
         let isSSD = dict["SolidState"] as? Bool
-        let model = (dict["MediaName"] as? String) ?? disk.mediaName
+        var model = (dict["MediaName"] as? String) ?? disk.mediaName
         let bus = (dict["BusProtocol"] as? String) ?? disk.busProtocol
         let location = (dict["DeviceLocation"] as? String) ?? (disk.isInternal ? "Internal" : "External")
 
-        var attributes: [SmartAttributeItem] = [
-            SmartAttributeItem(name: "S.M.A.R.T. 总体状态", value: smartStatus, status: smartStatus == "Verified" ? "健康" : "注意"),
-            SmartAttributeItem(name: "介质类型", value: isSSD == true ? "固态硬盘 (SSD)" : (isSSD == false ? "机械硬盘 (HDD)" : "未知")),
-            SmartAttributeItem(name: "总线接口", value: bus),
-            SmartAttributeItem(name: "设备位置", value: location),
-            SmartAttributeItem(name: "扇区大小", value: "\(disk.blockSize) Bytes")
-        ]
-
+        var attributes: [SmartAttributeItem] = []
+        var serial: String?
+        var firmware: String?
         var tempC: Int?
         var powerHours: Int?
+        var powerCycles: Int?
+        var unsafeShutdowns: Int?
         var pctUsed: Int?
+        var availSpare: Int?
+        var totalWritten: UInt64?
+        var totalRead: UInt64?
         var mediaErrors: Int?
+        var healthScore: Int?
         var source = "macOS diskutil"
 
-        // 2. Optional enrichment via Homebrew `smartctl -j -a`
-        if let smartctlPath = findSmartctlPath(), !disk.isVirtual {
+        // 2. Native IOKit IONVMeSMARTInterface (full 512-byte NVMe SMART log, zero external dependencies!)
+        if !disk.isVirtual {
+            let bridgeRes = physicalID.withCString { cStr in
+                diskcraft_read_nvme_smart(cStr)
+            }
+            if bridgeRes.success {
+                source = "macOS IOKit (IONVMeSMARTInterface 原生直读)"
+                let rawData = withUnsafeBytes(of: bridgeRes.rawLog) { Data($0) }
+                if let nvme = Self.parseNVMeSMARTLog(rawData) {
+                    let bModel = Self.cString(from: bridgeRes.model)
+                    let bSerial = Self.cString(from: bridgeRes.serial)
+                    let bFw = Self.cString(from: bridgeRes.firmware)
+                    if !bModel.isEmpty { model = bModel }
+                    if !bSerial.isEmpty { serial = bSerial }
+                    if !bFw.isEmpty { firmware = bFw }
+
+                    tempC = nvme.compositeTempC
+                    powerHours = Int(min(nvme.powerOnHours, UInt64(Int.max)))
+                    powerCycles = Int(min(nvme.powerCycles, UInt64(Int.max)))
+                    unsafeShutdowns = Int(min(nvme.unsafeShutdowns, UInt64(Int.max)))
+                    pctUsed = nvme.percentageUsed
+                    availSpare = nvme.availableSparePct
+                    totalWritten = nvme.totalBytesWritten
+                    totalRead = nvme.totalBytesRead
+                    mediaErrors = Int(min(nvme.mediaErrors, UInt64(Int.max)))
+                    healthScore = nvme.remainingLifePct
+
+                    attributes.append(contentsOf: Self.buildNVMeAttributeRows(nvme))
+                }
+            }
+        }
+
+        // 3. Optional enrichment via Homebrew `smartctl -j -a` (useful for external USB-SATA/NVMe boxes)
+        if tempC == nil, let smartctlPath = findSmartctlPath(), !disk.isVirtual {
             if let smartOut = try? await runner.run(
                 executable: smartctlPath,
-                arguments: ["-j", "-a", disk.deviceNode],
+                arguments: ["-j", "-a", "/dev/\(physicalID)"],
                 recordLog: false
             ), let parsed = Self.parseSmartctlJSON(smartOut.stdoutData) {
                 source = "macOS diskutil + smartctl"
@@ -81,26 +163,270 @@ public final class SmartHealthService: Sendable {
                 powerHours = parsed.powerOnHours
                 pctUsed = parsed.percentageUsed
                 mediaErrors = parsed.mediaErrors
+                if let used = pctUsed { healthScore = max(0, 100 - used) }
                 attributes.append(contentsOf: parsed.extraAttributes)
             }
         }
 
-        let healthy = smartStatus.localizedCaseInsensitiveContains("Verified")
-            || smartStatus.localizedCaseInsensitiveContains("Not Supported")
+        // Append general device & hardware metadata rows
+        attributes.append(contentsOf: [
+            SmartAttributeItem(code: "SYS", name: "S.M.A.R.T. 系统状态", value: smartStatus, rawValue: physicalID, status: smartStatus == "Verified" ? "健康" : "注意"),
+            SmartAttributeItem(code: "SYS", name: "介质类型", value: isSSD == true ? "固态硬盘 (SSD)" : (isSSD == false ? "机械硬盘 (HDD)" : "NVMe / 存储介质"), rawValue: bus),
+            SmartAttributeItem(code: "SYS", name: "物理设备节点", value: "/dev/\(physicalID)", rawValue: location),
+            SmartAttributeItem(code: "SYS", name: "逻辑扇区大小", value: "\(disk.blockSize) Bytes", rawValue: "\(disk.blockSize)")
+        ])
+        if let serial {
+            attributes.append(SmartAttributeItem(code: "HW", name: "硬盘序列号 (S/N)", value: serial, rawValue: serial))
+        }
+        if let firmware {
+            attributes.append(SmartAttributeItem(code: "HW", name: "固件版本 (Firmware)", value: firmware, rawValue: firmware))
+        }
+
+        let healthy = (smartStatus.localizedCaseInsensitiveContains("Verified")
+            || smartStatus.localizedCaseInsensitiveContains("Not Supported"))
+            && (mediaErrors ?? 0) == 0
+            && (pctUsed ?? 0) < 95
 
         return SmartHealthReport(
             deviceIdentifier: disk.deviceIdentifier,
+            physicalDiskIdentifier: physicalID,
             modelName: model,
-            overallStatus: smartStatus,
-            isHealthy: healthy && (mediaErrors ?? 0) == 0,
-            isSolidState: isSSD,
+            serialNumber: serial,
+            firmwareRevision: firmware,
+            overallStatus: smartStatus == "Verified" ? "Verified (健康)" : smartStatus,
+            isHealthy: healthy,
+            isSolidState: isSSD ?? (source.contains("NVMe") ? true : nil),
+            healthScorePct: healthScore,
             temperatureC: tempC,
             powerOnHours: powerHours,
+            powerCycles: powerCycles,
+            unsafeShutdowns: unsafeShutdowns,
             percentageUsed: pctUsed,
+            availableSparePct: availSpare,
+            totalBytesWritten: totalWritten,
+            totalBytesRead: totalRead,
             mediaErrors: mediaErrors,
             dataSource: source,
             attributes: attributes
         )
+    }
+
+    // MARK: - Pure NVMe 512-byte SMART Log Parser (NVMe Base Spec 1.4/2.0 Log Page 0x02)
+
+    public static func parseNVMeSMARTLog(_ rawLog: Data) -> NVMeSMARTDecoded? {
+        guard rawLog.count >= 224 else { return nil }
+
+        let critWarn = rawLog[0]
+        var warnFlags: [String] = []
+        if (critWarn & 0x01) != 0 { warnFlags.append("备用空间低于阈值") }
+        if (critWarn & 0x02) != 0 { warnFlags.append("温度超出安全阈值") }
+        if (critWarn & 0x04) != 0 { warnFlags.append("介质可靠性降级") }
+        if (critWarn & 0x08) != 0 { warnFlags.append("进入只读保护模式") }
+        if (critWarn & 0x10) != 0 { warnFlags.append("易失性缓存备份失效") }
+        let critText = warnFlags.isEmpty ? "无警告 (0x00)" : warnFlags.joined(separator: "、")
+
+        let tempK = Int(readUInt16LE(rawLog, offset: 1))
+        let tempC = tempK > 100 ? (tempK - 273) : tempK
+
+        let availSpare = Int(rawLog[3])
+        let availSpareThresh = Int(rawLog[4])
+        let pctUsed = Int(rawLog[5])
+
+        let dataRead = readUInt64LE(rawLog, offset: 32)
+        let dataWritten = readUInt64LE(rawLog, offset: 48)
+        let hostReads = readUInt64LE(rawLog, offset: 64)
+        let hostWrites = readUInt64LE(rawLog, offset: 80)
+        let busyTime = readUInt64LE(rawLog, offset: 96)
+        let powerCycles = readUInt64LE(rawLog, offset: 112)
+        let powerOnHours = readUInt64LE(rawLog, offset: 128)
+        let unsafeShutdowns = readUInt64LE(rawLog, offset: 144)
+        let mediaErrors = readUInt64LE(rawLog, offset: 160)
+        let errLogEntries = readUInt64LE(rawLog, offset: 176)
+        let warnTempMin = readUInt32LE(rawLog, offset: 192)
+        let critTempMin = readUInt32LE(rawLog, offset: 196)
+
+        // Optional Temperature Sensors 1..8 at offsets 200..215 (2 bytes each in Kelvin)
+        var sensors: [Int] = []
+        for idx in 0..<8 {
+            let k = Int(readUInt16LE(rawLog, offset: 200 + idx * 2))
+            if k >= 200 && k <= 450 {
+                sensors.append(k - 273)
+            }
+        }
+
+        return NVMeSMARTDecoded(
+            criticalWarning: critWarn,
+            criticalWarningText: critText,
+            compositeTempC: tempC,
+            availableSparePct: availSpare,
+            availableSpareThresholdPct: availSpareThresh,
+            percentageUsed: pctUsed,
+            dataUnitsRead: dataRead,
+            dataUnitsWritten: dataWritten,
+            hostReadCommands: hostReads,
+            hostWriteCommands: hostWrites,
+            controllerBusyMinutes: busyTime,
+            powerCycles: powerCycles,
+            powerOnHours: powerOnHours,
+            unsafeShutdowns: unsafeShutdowns,
+            mediaErrors: mediaErrors,
+            errorLogEntries: errLogEntries,
+            warningTempMinutes: warnTempMin,
+            criticalTempMinutes: critTempMin,
+            temperatureSensorsC: sensors
+        )
+    }
+
+    public static func buildNVMeAttributeRows(_ nvme: NVMeSMARTDecoded) -> [SmartAttributeItem] {
+        let numberFmt = NumberFormatter()
+        numberFmt.numberStyle = .decimal
+        func fmtNum(_ v: UInt64) -> String {
+            numberFmt.string(from: NSNumber(value: v)) ?? "\(v)"
+        }
+
+        var rows: [SmartAttributeItem] = [
+            SmartAttributeItem(
+                code: "0x01",
+                name: "严重警告标志 (Critical Warning)",
+                value: nvme.criticalWarningText,
+                rawValue: String(format: "0x%02X", nvme.criticalWarning),
+                status: nvme.criticalWarning == 0 ? "正常" : "警告"
+            ),
+            SmartAttributeItem(
+                code: "0x02",
+                name: "综合温度 (Composite Temperature)",
+                value: "\(nvme.compositeTempC) °C",
+                rawValue: "\(nvme.compositeTempC + 273) K",
+                status: nvme.compositeTempC > 70 ? "偏高" : "正常"
+            ),
+            SmartAttributeItem(
+                code: "0x03",
+                name: "剩余备用块 (Available Spare)",
+                value: "\(nvme.availableSparePct)%",
+                rawValue: "\(nvme.availableSparePct)",
+                status: nvme.availableSparePct <= nvme.availableSpareThresholdPct ? "警告" : "正常"
+            ),
+            SmartAttributeItem(
+                code: "0x04",
+                name: "备用块告警阈值 (Spare Threshold)",
+                value: "\(nvme.availableSpareThresholdPct)%",
+                rawValue: "\(nvme.availableSpareThresholdPct)"
+            ),
+            SmartAttributeItem(
+                code: "0x05",
+                name: "SSD 寿命已用 / 剩余健康度",
+                value: "已用 \(nvme.percentageUsed)% · 剩余 \(nvme.remainingLifePct)%",
+                rawValue: "\(nvme.percentageUsed)%",
+                status: nvme.percentageUsed >= 90 ? "警告" : "正常"
+            ),
+            SmartAttributeItem(
+                code: "0x06",
+                name: "累计读取数据量 (Data Units Read)",
+                value: ByteFormat.string(from: nvme.totalBytesRead),
+                rawValue: "\(fmtNum(nvme.dataUnitsRead)) units"
+            ),
+            SmartAttributeItem(
+                code: "0x07",
+                name: "累计写入数据量 (TBW / Data Written)",
+                value: ByteFormat.string(from: nvme.totalBytesWritten),
+                rawValue: "\(fmtNum(nvme.dataUnitsWritten)) units"
+            ),
+            SmartAttributeItem(
+                code: "0x08",
+                name: "主机读取命令总数 (Host Read Cmds)",
+                value: fmtNum(nvme.hostReadCommands),
+                rawValue: "\(nvme.hostReadCommands)"
+            ),
+            SmartAttributeItem(
+                code: "0x09",
+                name: "主机写入命令总数 (Host Write Cmds)",
+                value: fmtNum(nvme.hostWriteCommands),
+                rawValue: "\(nvme.hostWriteCommands)"
+            ),
+            SmartAttributeItem(
+                code: "0x0A",
+                name: "控制器繁忙时长 (Controller Busy Time)",
+                value: "\(fmtNum(nvme.controllerBusyMinutes)) 分钟",
+                rawValue: "\(nvme.controllerBusyMinutes) min"
+            ),
+            SmartAttributeItem(
+                code: "0x0B",
+                name: "累计通电次数 (Power Cycles)",
+                value: "\(fmtNum(nvme.powerCycles)) 次",
+                rawValue: "\(nvme.powerCycles)"
+            ),
+            SmartAttributeItem(
+                code: "0x0C",
+                name: "累计通电时长 (Power-On Hours)",
+                value: "\(fmtNum(nvme.powerOnHours)) 小时 (约 \(nvme.powerOnHours / 24) 天)",
+                rawValue: "\(nvme.powerOnHours) h"
+            ),
+            SmartAttributeItem(
+                code: "0x0D",
+                name: "异常/非正常断电次数 (Unsafe Shutdowns)",
+                value: "\(fmtNum(nvme.unsafeShutdowns)) 次",
+                rawValue: "\(nvme.unsafeShutdowns)",
+                status: nvme.unsafeShutdowns > 50 ? "注意" : "正常"
+            ),
+            SmartAttributeItem(
+                code: "0x0E",
+                name: "介质与数据完整性错误 (Media Errors)",
+                value: "\(nvme.mediaErrors)",
+                rawValue: "\(nvme.mediaErrors)",
+                status: nvme.mediaErrors > 0 ? "异常" : "正常"
+            ),
+            SmartAttributeItem(
+                code: "0x0F",
+                name: "错误日志条目总数 (Error Log Entries)",
+                value: "\(fmtNum(nvme.errorLogEntries))",
+                rawValue: "\(nvme.errorLogEntries)"
+            ),
+            SmartAttributeItem(
+                code: "0x10",
+                name: "警告过温累计时长 (Warning Temp Time)",
+                value: "\(nvme.warningTempMinutes) 分钟",
+                rawValue: "\(nvme.warningTempMinutes) min",
+                status: nvme.warningTempMinutes > 0 ? "注意" : "正常"
+            ),
+            SmartAttributeItem(
+                code: "0x11",
+                name: "严重过温累计时长 (Critical Temp Time)",
+                value: "\(nvme.criticalTempMinutes) 分钟",
+                rawValue: "\(nvme.criticalTempMinutes) min",
+                status: nvme.criticalTempMinutes > 0 ? "警告" : "正常"
+            )
+        ]
+
+        for (idx, t) in nvme.temperatureSensorsC.enumerated() {
+            rows.append(SmartAttributeItem(
+                code: String(format: "0x%02X", 0x12 + idx),
+                name: "温度传感器 #\(idx + 1) (Temp Sensor \(idx + 1))",
+                value: "\(t) °C",
+                rawValue: "\(t + 273) K",
+                status: t > 70 ? "偏高" : "正常"
+            ))
+        }
+        return rows
+    }
+
+    private func resolvePhysicalDiskID(disk: DiskDevice, infoDict: [String: Any]) -> String {
+        // Check APFSPhysicalStores -> e.g. [{ APFSPhysicalStore: "disk0s2" }] -> "disk0"
+        if let stores = infoDict["APFSPhysicalStores"] as? [[String: Any]],
+           let storeDev = stores.first?["APFSPhysicalStore"] as? String {
+            return stripPartitionSuffix(storeDev)
+        }
+        if let parentWhole = infoDict["ParentWholeDisk"] as? String, !parentWhole.isEmpty {
+            return parentWhole
+        }
+        return stripPartitionSuffix(disk.deviceIdentifier)
+    }
+
+    private func stripPartitionSuffix(_ dev: String) -> String {
+        // e.g. "disk0s2" -> "disk0"
+        guard dev.hasPrefix("disk") else { return dev }
+        let suffix = dev.dropFirst(4)
+        let digits = suffix.prefix(while: { $0.isNumber })
+        return digits.isEmpty ? dev : "disk\(digits)"
     }
 
     public struct SmartctlParsed: Sendable {
@@ -125,26 +451,26 @@ public final class SmartHealthService: Sendable {
 
         if let t = (root["temperature"] as? [String: Any])?["current"] as? Int {
             temp = t
-            attrs.append(SmartAttributeItem(name: "当前温度", value: "\(t) °C", status: t > 65 ? "偏高" : "正常"))
+            attrs.append(SmartAttributeItem(code: "0x02", name: "当前温度", value: "\(t) °C", rawValue: "\(t)", status: t > 65 ? "偏高" : "正常"))
         }
         if let p = (root["power_on_time"] as? [String: Any])?["hours"] as? Int {
             hours = p
-            attrs.append(SmartAttributeItem(name: "累计通电时间", value: "\(p) 小时"))
+            attrs.append(SmartAttributeItem(code: "0x0C", name: "累计通电时间", value: "\(p) 小时", rawValue: "\(p)"))
         }
         if let nvme = root["nvme_smart_health_information_log"] as? [String: Any] {
             if let used = nvme["percentage_used"] as? Int {
                 pctUsed = used
-                attrs.append(SmartAttributeItem(name: "SSD 寿命损耗", value: "\(used)%", status: used > 85 ? "警告" : "正常"))
+                attrs.append(SmartAttributeItem(code: "0x05", name: "SSD 寿命损耗", value: "\(used)%", rawValue: "\(used)%", status: used > 85 ? "警告" : "正常"))
             }
             if let spare = nvme["available_spare"] as? Int {
-                attrs.append(SmartAttributeItem(name: "剩余备用块", value: "\(spare)%", status: spare < 20 ? "警告" : "正常"))
+                attrs.append(SmartAttributeItem(code: "0x03", name: "剩余备用块", value: "\(spare)%", rawValue: "\(spare)%", status: spare < 20 ? "警告" : "正常"))
             }
             if let err = nvme["media_errors"] as? Int {
                 mediaErr = err
-                attrs.append(SmartAttributeItem(name: "介质与数据完整性错误", value: "\(err)", status: err > 0 ? "异常" : "正常"))
+                attrs.append(SmartAttributeItem(code: "0x0E", name: "介质与数据完整性错误", value: "\(err)", rawValue: "\(err)", status: err > 0 ? "异常" : "正常"))
             }
             if let cycles = nvme["power_cycles"] as? Int {
-                attrs.append(SmartAttributeItem(name: "通电次数", value: "\(cycles) 次"))
+                attrs.append(SmartAttributeItem(code: "0x0B", name: "通电次数", value: "\(cycles) 次", rawValue: "\(cycles)"))
             }
         }
 
@@ -160,5 +486,29 @@ public final class SmartHealthService: Sendable {
     private func findSmartctlPath() -> String? {
         let candidates = ["/opt/homebrew/bin/smartctl", "/usr/local/bin/smartctl"]
         return candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+    }
+
+    private static func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
+        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+    }
+
+    private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readUInt64LE(_ data: Data, offset: Int) -> UInt64 {
+        let lo = UInt64(readUInt32LE(data, offset: offset))
+        let hi = UInt64(readUInt32LE(data, offset: offset + 4))
+        return lo | (hi << 32)
+    }
+
+    private static func cString<T>(from tuple: T) -> String {
+        withUnsafeBytes(of: tuple) { raw in
+            let bytes = raw.prefix(while: { $0 != 0 })
+            return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
     }
 }
