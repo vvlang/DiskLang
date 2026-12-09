@@ -1,0 +1,159 @@
+import Foundation
+
+public enum DiskCoreError: LocalizedError, Sendable {
+    case commandFailed(command: String, exitCode: Int32, stderr: String)
+    case parseFailed(String)
+    case systemDiskProtected(String)
+    case invalidInput(String)
+    case rawAccessDenied(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .commandFailed(let cmd, let code, let stderr):
+            let msg = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "命令执行失败 (退出码 \(code)): \(msg.isEmpty ? cmd : msg)"
+        case .parseFailed(let detail):
+            return "解析磁盘信息失败: \(detail)"
+        case .systemDiskProtected(let target):
+            return "安全拦截：\(target) 属于当前 macOS 启动系统盘，已禁止高危破坏性操作。"
+        case .invalidInput(let detail):
+            return "参数无效: \(detail)"
+        case .rawAccessDenied(let detail):
+            return "无法读取原始设备扇区: \(detail)"
+        }
+    }
+}
+
+public struct CommandOutput: Sendable {
+    public let exitCode: Int32
+    public let stdoutData: Data
+    public let stderrData: Data
+
+    public var stdout: String { String(data: stdoutData, encoding: .utf8) ?? "" }
+    public var stderr: String { String(data: stderrData, encoding: .utf8) ?? "" }
+}
+
+/// Executes system binaries (`diskutil`, `hdiutil`) with optional administrator authorization.
+public actor CommandRunner {
+    public private(set) var logs: [CommandLogEntry] = []
+
+    public init() {}
+
+    public func clearLogs() {
+        logs.removeAll()
+    }
+
+    /// Run an executable directly without elevation.
+    public func run(
+        executable: String,
+        arguments: [String],
+        recordLog: Bool = true
+    ) throws -> CommandOutput {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        try process.run()
+        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        let output = CommandOutput(
+            exitCode: process.terminationStatus,
+            stdoutData: stdoutData,
+            stderrData: stderrData
+        )
+
+        let displayCommand = ([executable] + arguments).joined(separator: " ")
+        if recordLog {
+            appendLog(CommandLogEntry(
+                command: displayCommand,
+                exitCode: output.exitCode,
+                stdout: output.stdout,
+                stderr: output.stderr,
+                requiresPrivilege: false
+            ))
+        }
+
+        if output.exitCode != 0 {
+            throw DiskCoreError.commandFailed(
+                command: displayCommand,
+                exitCode: output.exitCode,
+                stderr: output.stderr
+            )
+        }
+        return output
+    }
+
+    /// Run a shell-escaped command with macOS administrator authorization dialog (AppleScript).
+    /// In production builds, this can be replaced with an SMAppService XPC Privileged Helper.
+    public func runPrivileged(executable: String, arguments: [String]) throws -> CommandOutput {
+        let escapedArgs = ([executable] + arguments).map { Self.shellEscape($0) }.joined(separator: " ")
+        let appleScript = "do shell script \"\(Self.appleScriptEscape(escapedArgs))\" with administrator privileges"
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", appleScript]
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        try process.run()
+        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        let output = CommandOutput(
+            exitCode: process.terminationStatus,
+            stdoutData: stdoutData,
+            stderrData: stderrData
+        )
+
+        let displayCommand = "sudo " + ([executable] + arguments).joined(separator: " ")
+        appendLog(CommandLogEntry(
+            command: displayCommand,
+            exitCode: output.exitCode,
+            stdout: output.stdout,
+            stderr: output.stderr,
+            requiresPrivilege: true
+        ))
+
+        if output.exitCode != 0 {
+            throw DiskCoreError.commandFailed(
+                command: displayCommand,
+                exitCode: output.exitCode,
+                stderr: output.stderr
+            )
+        }
+        return output
+    }
+
+    private func appendLog(_ entry: CommandLogEntry) {
+        logs.insert(entry, at: 0)
+        if logs.count > 200 {
+            logs.removeLast(logs.count - 200)
+        }
+    }
+
+    public static func shellEscape(_ arg: String) -> String {
+        if arg.isEmpty { return "''" }
+        let safeChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "/._-:+@"))
+        if arg.unicodeScalars.allSatisfy({ safeChars.contains($0) }) {
+            return arg
+        }
+        return "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func appleScriptEscape(_ script: String) -> String {
+        script
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+}
