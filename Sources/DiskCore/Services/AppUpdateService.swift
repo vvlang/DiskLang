@@ -230,15 +230,15 @@ public final class AppUpdateService: Sendable {
         )
     }
 
-    /// Streams the `.dmg` installer into `~/Downloads` with live byte progress.
+    /// Streams the `.dmg` installer into `/tmp/DiskLang-Update` (avoids ~/Downloads TCC prompts) with live byte progress.
     public func downloadDMG(
         from url: URL,
         fileName: String,
         onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
     ) async throws -> URL {
-        let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let destination = downloadsDir.appendingPathComponent(fileName)
+        let updateDir = URL(fileURLWithPath: "/tmp/DiskLang-Update", isDirectory: true)
+        try FileManager.default.createDirectory(at: updateDir, withIntermediateDirectories: true)
+        let destination = updateDir.appendingPathComponent(fileName)
 
         var request = URLRequest(url: url)
         request.setValue("DiskLang-Updater", forHTTPHeaderField: "User-Agent")
@@ -293,13 +293,38 @@ public final class AppUpdateService: Sendable {
         targetAppURL: URL,
         currentPID: Int32 = ProcessInfo.processInfo.processIdentifier
     ) async throws {
-        // 1. Silently attach the DMG without opening a Finder window
-        let runner = CommandRunner()
-        let attachOut = try await runner.run(
-            executable: "/usr/bin/hdiutil",
-            arguments: ["attach", "-nobrowse", "-noautoopen", "-plist", dmgURL.path],
-            recordLog: false
+        // Clear any quarantine flag on the downloaded DMG so hdiutil attaches instantly without stalling
+        _ = try? await Self.runNonBlocking(
+            executable: "/usr/bin/xattr",
+            arguments: ["-d", "com.apple.quarantine", dmgURL.path],
+            timeoutSeconds: 5
         )
+
+        // 1. Silently attach the DMG with `-noverify` and `-mountrandom` (never blocks on stdin or Gatekeeper scan)
+        let mountRoot = URL(fileURLWithPath: "/tmp/disklang-mnt-\(currentPID)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: mountRoot, withIntermediateDirectories: true)
+
+        let attachOut = try await Self.runNonBlocking(
+            executable: "/usr/bin/hdiutil",
+            arguments: [
+                "attach",
+                "-nobrowse",
+                "-noautoopen",
+                "-noverify",
+                "-mountrandom", mountRoot.path,
+                "-plist",
+                dmgURL.path
+            ],
+            timeoutSeconds: 25
+        )
+
+        guard attachOut.exitCode == 0 else {
+            throw DiskCoreError.commandFailed(
+                command: "hdiutil attach",
+                exitCode: attachOut.exitCode,
+                stderr: attachOut.stderr
+            )
+        }
 
         guard let mountPoint = Self.parseMountedVolumePath(plistData: attachOut.stdoutData) else {
             throw DiskCoreError.parseFailed("挂载更新镜像失败：未能解析挂载路径")
@@ -314,7 +339,7 @@ public final class AppUpdateService: Sendable {
             .first(where: { $0.pathExtension == "app" }) {
             sourceAppURL = found
         } else {
-            _ = try? await runner.run(executable: "/usr/bin/hdiutil", arguments: ["detach", mountPoint, "-force"], recordLog: false)
+            _ = try? await Self.runNonBlocking(executable: "/usr/bin/hdiutil", arguments: ["detach", mountPoint, "-force"], timeoutSeconds: 10)
             throw DiskCoreError.parseFailed("更新镜像中未找到 DiskLang.app")
         }
 
@@ -328,6 +353,7 @@ public final class AppUpdateService: Sendable {
         DST_APP="$3"
         MOUNT_POINT="$4"
         DMG_PATH="$5"
+        MOUNT_ROOT="$6"
 
         # Wait up to 15s for current DiskLang process to exit cleanly
         for _ in $(seq 1 75); do
@@ -353,13 +379,13 @@ public final class AppUpdateService: Sendable {
             exit 1
           fi
         else
-          # Escape single quotes for AppleScript shell execution when /Applications requires admin rights
           ESC_SRC="${SRC_APP//\\'/\\\\\\'}"
           ESC_DST="${DST_APP//\\'/\\\\\\'}"
           osascript -e "do shell script \\"rm -rf '${ESC_DST}.old' && ([ -e '${ESC_DST}' ] && mv '${ESC_DST}' '${ESC_DST}.old' || true) && ditto '${ESC_SRC}' '${ESC_DST}' && xattr -cr '${ESC_DST}' && chmod 755 '${ESC_DST}/Contents/MacOS/DiskLang' && rm -rf '${ESC_DST}.old'\\" with administrator privileges"
         fi
 
         hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
+        rmdir "$MOUNT_ROOT" 2>/dev/null || true
         rm -f "$DMG_PATH"
         rm -f "$0"
         open -n "$DST_APP"
@@ -371,11 +397,96 @@ public final class AppUpdateService: Sendable {
         // 3. Launch detached updater process (survives app termination)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-        proc.arguments = [scriptURL.path, "\(currentPID)", sourceAppURL.path, targetAppURL.path, mountPoint, dmgURL.path]
+        proc.arguments = [scriptURL.path, "\(currentPID)", sourceAppURL.path, targetAppURL.path, mountPoint, dmgURL.path, mountRoot.path]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()
+    }
+
+    /// Runs a subprocess off the cooperative pool with closed stdin, concurrent stdout/stderr draining, and a hard timeout.
+    private static func runNonBlocking(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: Double
+    ) async throws -> CommandOutput {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: executable)
+                proc.arguments = arguments
+                proc.standardInput = FileHandle.nullDevice
+
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
+
+                final class Box: @unchecked Sendable {
+                    var outData = Data()
+                    var errData = Data()
+                    var resumed = false
+                    let lock = NSLock()
+                }
+                let box = Box()
+
+                let readGroup = DispatchGroup()
+                readGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    box.outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    readGroup.leave()
+                }
+                readGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    box.errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    readGroup.leave()
+                }
+
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
+                timer.schedule(deadline: .now() + timeoutSeconds)
+                timer.setEventHandler {
+                    if proc.isRunning {
+                        proc.terminate()
+                    }
+                    box.lock.lock()
+                    let shouldResume = !box.resumed
+                    box.resumed = true
+                    box.lock.unlock()
+                    if shouldResume {
+                        continuation.resume(throwing: DiskCoreError.invalidInput("挂载更新镜像超时（\(Int(timeoutSeconds)) 秒），请重试"))
+                    }
+                }
+                timer.resume()
+
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    timer.cancel()
+                    readGroup.wait()
+
+                    box.lock.lock()
+                    let shouldResume = !box.resumed
+                    box.resumed = true
+                    box.lock.unlock()
+                    if shouldResume {
+                        continuation.resume(returning: CommandOutput(
+                            exitCode: proc.terminationStatus,
+                            stdoutData: box.outData,
+                            stderrData: box.errData
+                        ))
+                    }
+                } catch {
+                    timer.cancel()
+                    box.lock.lock()
+                    let shouldResume = !box.resumed
+                    box.resumed = true
+                    box.lock.unlock()
+                    if shouldResume {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }
     }
 
     public static func parseMountedVolumePath(plistData: Data) -> String? {
