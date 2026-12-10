@@ -453,5 +453,11 @@ struct DiskCoreTests {
         #expect(info.dmgFileName == "DiskLang-0.2.8-macOS-universal.dmg")
         #expect(info.dmgSizeBytes == 5_242_880)
         #expect(info.dmgDownloadURL?.absoluteString.hasSuffix(".dmg") == true)
+
+        // Rate-limit-free redirect & expanded_assets HTML parser
+        let redirectURL = try #require(URL(string: "https://github.com/vvlang/DiskLang/releases/tag/v0.2.6"))
+        #expect(AppUpdateService.extractTagFromReleaseURL(redirectURL) == "v0.2.6")
+        let sampleHTML = #"<a href="/vvlang/DiskLang/releases/download/v0.2.6/DiskLang-0.2.6-macOS-universal.dmg">DMG</a>"#
+        #expect(AppUpdateService.extractDMGPathFromExpandedAssetsHTML(sampleHTML) == "/vvlang/DiskLang/releases/download/v0.2.6/DiskLang-0.2.6-macOS-universal.dmg")
     }
 }

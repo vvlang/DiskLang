@@ -62,27 +62,119 @@ public final class AppUpdateService: Sendable {
         return "0.2.0"
     }
 
-    /// Queries GitHub Releases `/releases/latest` API.
+    /// Queries GitHub Releases `/releases/latest` API, automatically falling back to the
+    /// rate-limit-free web redirect (`https://github.com/<repo>/releases/latest`) when
+    /// `api.github.com` returns HTTP 403/429 rate-limit errors.
     public func checkForUpdates(currentVersion: String = AppUpdateService.currentAppVersion) async throws -> UpdateCheckResult {
+        let release: ReleaseUpdateInfo
+        if let apiRelease = try? await fetchViaGitHubAPI(currentVersion: currentVersion) {
+            release = apiRelease
+        } else {
+            release = try await fetchViaWebRedirect(currentVersion: currentVersion)
+        }
+
+        if SemVer(release.version) > SemVer(currentVersion) {
+            return .updateAvailable(currentVersion: currentVersion, release: release)
+        }
+        return .upToDate(currentVersion: currentVersion, latestVersion: release.version)
+    }
+
+    private func fetchViaGitHubAPI(currentVersion: String) async throws -> ReleaseUpdateInfo {
         guard let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else {
             throw DiskCoreError.invalidInput("无效的更新仓库地址")
         }
 
         var request = URLRequest(url: url)
-        request.timeoutInterval = 15
+        request.timeoutInterval = 12
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("DiskLang-Updater/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            throw DiskCoreError.invalidInput("检查更新失败 (HTTP \(http.statusCode))")
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw DiskCoreError.invalidInput("GitHub API 返回 HTTP \(code)")
+        }
+        return try Self.parseGitHubReleaseJSON(data)
+    }
+
+    /// Rate-limit-free fallback: follows `https://github.com/<repo>/releases/latest` 302 redirect
+    /// to `/releases/tag/<tag>` and resolves the `.dmg` asset URL without hitting `api.github.com`.
+    private func fetchViaWebRedirect(currentVersion: String) async throws -> ReleaseUpdateInfo {
+        guard let latestURL = URL(string: "https://github.com/\(repo)/releases/latest") else {
+            throw DiskCoreError.invalidInput("无效的 GitHub Releases 地址")
         }
 
-        let release = try Self.parseGitHubReleaseJSON(data)
-        if SemVer(release.version) > SemVer(currentVersion) {
-            return .updateAvailable(currentVersion: currentVersion, release: release)
+        var request = URLRequest(url: latestURL)
+        request.timeoutInterval = 15
+        request.setValue("DiskLang-Updater/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200...399).contains(http.statusCode),
+              let finalURL = http.url,
+              let tagName = Self.extractTagFromReleaseURL(finalURL) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+            throw DiskCoreError.invalidInput("无法获取最新版本信息 (HTTP \(code))")
         }
-        return .upToDate(currentVersion: currentVersion, latestVersion: release.version)
+
+        let version = tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
+        var dmgName = "DiskLang-\(version)-macOS-universal.dmg"
+        var dmgURL = URL(string: "https://github.com/\(repo)/releases/download/\(tagName)/\(dmgName)")
+
+        // Try reading expanded_assets HTML to discover exact .dmg filename if it differs
+        if let assetsURL = URL(string: "https://github.com/\(repo)/releases/expanded_assets/\(tagName)"),
+           let (htmlData, _) = try? await URLSession.shared.data(from: assetsURL),
+           let html = String(data: htmlData, encoding: .utf8),
+           let discoveredPath = Self.extractDMGPathFromExpandedAssetsHTML(html) {
+            dmgURL = URL(string: "https://github.com\(discoveredPath)")
+            dmgName = URL(fileURLWithPath: discoveredPath).lastPathComponent
+        }
+
+        // Probe Content-Length via HEAD so the progress bar shows exact file size
+        var dmgSize: UInt64?
+        if let dURL = dmgURL {
+            var headReq = URLRequest(url: dURL)
+            headReq.httpMethod = "HEAD"
+            headReq.timeoutInterval = 10
+            if let (_, headResp) = try? await URLSession.shared.data(for: headReq),
+               headResp.expectedContentLength > 0 {
+                dmgSize = UInt64(headResp.expectedContentLength)
+            }
+        }
+
+        return ReleaseUpdateInfo(
+            tagName: tagName,
+            version: version,
+            title: "DiskLang \(tagName) (macOS Universal)",
+            releaseNotes: "已通过 GitHub Releases 官方直连通道检测到新版本 \(tagName)（Apple Silicon + Intel 通用版）。点击下方「下载并重启自动安装」即可自动完成替换更新。",
+            htmlURL: finalURL,
+            publishedAt: nil,
+            dmgDownloadURL: dmgURL,
+            dmgFileName: dmgName,
+            dmgSizeBytes: dmgSize
+        )
+    }
+
+    public static func extractTagFromReleaseURL(_ url: URL) -> String? {
+        let components = url.pathComponents
+        if let tagIdx = components.firstIndex(of: "tag"), tagIdx + 1 < components.count {
+            let tag = components[tagIdx + 1]
+            return tag.isEmpty ? nil : tag
+        }
+        return nil
+    }
+
+    public static func extractDMGPathFromExpandedAssetsHTML(_ html: String) -> String? {
+        // Matches href="/vvlang/DiskLang/releases/download/v0.2.6/DiskLang-0.2.6-macOS-universal.dmg"
+        let pattern = #"href="(/[^"]+/releases/download/[^"]+\.dmg)""#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(html.startIndex..<html.endIndex, in: html)
+        let matches = regex.matches(in: html, range: range)
+        let paths = matches.compactMap { m -> String? in
+            guard let r = Range(m.range(at: 1), in: html) else { return nil }
+            return String(html[r])
+        }
+        return paths.first(where: { $0.lowercased().contains("universal") }) ?? paths.first
     }
 
     /// Pure JSON parser for GitHub `/releases/latest` response (unit-testable).
