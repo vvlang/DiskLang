@@ -112,9 +112,19 @@ public final class DiskManagerService: Sendable {
         disk: DiskDevice,
         scheme: PartitionScheme,
         format: FileSystemFormat,
-        name: String
+        name: String,
+        noEFI: Bool = false
     ) -> [String] {
+        if scheme == .superfloppy {
+            if format == .fat32 {
+                return ["/sbin/newfs_msdos", "-F", "32", "-v", name, disk.rawDeviceNode]
+            }
+            return ["/sbin/newfs_exfat", "-v", name, disk.rawDeviceNode]
+        }
         let schemeToken = (scheme == .mbr) ? "MBRFormat" : "GPTFormat"
+        if noEFI && scheme == .gpt {
+            return ["/usr/sbin/diskutil", "eraseDisk", "-noEFI", format.diskutilToken, name, schemeToken, disk.deviceIdentifier]
+        }
         return ["/usr/sbin/diskutil", "eraseDisk", format.diskutilToken, name, schemeToken, disk.deviceIdentifier]
     }
 
@@ -262,6 +272,7 @@ public final class DiskManagerService: Sendable {
         scheme: PartitionScheme,
         format: FileSystemFormat,
         name: String,
+        noEFI: Bool = false,
         usePrivilege: Bool = false
     ) async throws {
         guard !disk.isSystemDisk else {
@@ -271,8 +282,35 @@ public final class DiskManagerService: Sendable {
         guard !trimmed.isEmpty else {
             throw DiskCoreError.invalidInput("卷标名称不能为空")
         }
+
+        // Partitionless Superfloppy whole-disk volume (just like factory USB flash drives!)
+        if scheme == .superfloppy {
+            guard format == .exFAT || format == .fat32 else {
+                throw DiskCoreError.invalidInput("无分区表独立分区 (Superfloppy) 仅支持 ExFAT 或 FAT32 格式")
+            }
+            _ = try await runner.run(executable: "/usr/sbin/diskutil", arguments: ["unmountDisk", "force", disk.deviceIdentifier])
+            let newfsExec = (format == .fat32) ? "/sbin/newfs_msdos" : "/sbin/newfs_exfat"
+            let newfsArgs = (format == .fat32)
+                ? ["-F", "32", "-v", trimmed, disk.rawDeviceNode]
+                : ["-v", trimmed, disk.rawDeviceNode]
+            do {
+                _ = try await runner.run(executable: newfsExec, arguments: newfsArgs)
+            } catch DiskCoreError.commandFailed(_, _, let stderr)
+                where stderr.localizedCaseInsensitiveContains("permission")
+                || stderr.localizedCaseInsensitiveContains("denied")
+                || stderr.localizedCaseInsensitiveContains("operation not permitted") {
+                _ = try await runner.runPrivileged(executable: newfsExec, arguments: newfsArgs)
+            }
+            _ = try? await runner.run(executable: "/usr/sbin/diskutil", arguments: ["mount", disk.deviceIdentifier])
+            return
+        }
+
         let schemeToken = (scheme == .mbr) ? "MBRFormat" : "GPTFormat"
-        let args = ["eraseDisk", format.diskutilToken, trimmed, schemeToken, disk.deviceIdentifier]
+        var args = ["eraseDisk"]
+        if noEFI && scheme == .gpt {
+            args.append("-noEFI")
+        }
+        args.append(contentsOf: [format.diskutilToken, trimmed, schemeToken, disk.deviceIdentifier])
         try await execute(arguments: args, usePrivilege: usePrivilege)
     }
 

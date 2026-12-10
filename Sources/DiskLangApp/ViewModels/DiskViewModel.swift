@@ -27,7 +27,7 @@ public enum ActiveSheet: Identifiable {
     case splitPartition(PartitionItem)
     case resizePartition(PartitionItem)
     case addAPFSVolume(DiskDevice)
-    case eraseDisk(DiskDevice)
+    case eraseDisk(DiskDevice, defaultScheme: PartitionScheme = .gpt)
     case quickPartition(DiskDevice)
     case renameVolume(PartitionItem)
     case createImage(sourceDevice: String, defaultName: String)
@@ -40,7 +40,7 @@ public enum ActiveSheet: Identifiable {
         case .splitPartition(let p): return "splitPartition-\(p.id)"
         case .resizePartition(let p): return "resizePartition-\(p.id)"
         case .addAPFSVolume(let d): return "addAPFSVolume-\(d.id)"
-        case .eraseDisk(let d): return "eraseDisk-\(d.id)"
+        case .eraseDisk(let d, let s): return "eraseDisk-\(d.id)-\(s.rawValue)"
         case .quickPartition(let d): return "quickPartition-\(d.id)"
         case .renameVolume(let p): return "renameVolume-\(p.id)"
         case .createImage(let src, _): return "createImage-\(src)"

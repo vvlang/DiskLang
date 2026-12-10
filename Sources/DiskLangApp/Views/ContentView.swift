@@ -30,8 +30,8 @@ struct ContentView: View {
                 ResizePartitionSheet(viewModel: viewModel, partition: part)
             case .addAPFSVolume(let disk):
                 AddAPFSVolumeSheet(viewModel: viewModel, containerDisk: disk)
-            case .eraseDisk(let disk):
-                EraseDiskSheet(viewModel: viewModel, disk: disk)
+            case .eraseDisk(let disk, let defaultScheme):
+                EraseDiskSheet(viewModel: viewModel, disk: disk, defaultScheme: defaultScheme)
             case .quickPartition(let disk):
                 QuickPartitionSheet(viewModel: viewModel, disk: disk)
             case .renameVolume(let part):
@@ -564,6 +564,13 @@ struct ContentView: View {
         if !disk.isSystemDisk && !disk.isSynthesizedAPFS {
             Button {
                 viewModel.selectDisk(disk)
+                viewModel.activeSheet = .eraseDisk(disk, defaultScheme: .superfloppy)
+            } label: {
+                Label(settings.t("新建独立整盘分区 (像 U 盘一样)…", "Create Standalone Volume (USB Style)…"), systemImage: "externaldrive.fill.badge.plus")
+            }
+
+            Button {
+                viewModel.selectDisk(disk)
                 viewModel.activeSheet = .quickPartition(disk)
             } label: {
                 Label(settings.t("快速多分区…", "Quick Partition…"), systemImage: "rectangle.split.3x1")
@@ -581,7 +588,7 @@ struct ContentView: View {
 
         Button {
             viewModel.selectDisk(disk)
-            viewModel.activeSheet = .eraseDisk(disk)
+            viewModel.activeSheet = .eraseDisk(disk, defaultScheme: .gpt)
         } label: {
             Label(settings.t("重建整盘分区表 (GPT/MBR)…", "Rebuild Partition Table (GPT/MBR)…"), systemImage: "internaldrive.trianglebadge.exclamationmark")
         }
@@ -779,9 +786,16 @@ struct ContentView: View {
                 }
                 .disabled(viewModel.selectedDisk == nil)
 
+                Button(settings.t("新建独立整盘分区 (像 U 盘一样)", "Create Standalone Volume (USB Style)")) {
+                    if let disk = viewModel.selectedDisk {
+                        viewModel.activeSheet = .eraseDisk(disk, defaultScheme: .superfloppy)
+                    }
+                }
+                .disabled(viewModel.selectedDisk == nil || (viewModel.selectedDisk?.isSystemDisk ?? true) || (viewModel.selectedDisk?.isSynthesizedAPFS ?? true))
+
                 Button(settings.t("重建整盘分区表 (GPT/MBR)", "Rebuild Partition Table (GPT/MBR)")) {
                     if let disk = viewModel.selectedDisk {
-                        viewModel.activeSheet = .eraseDisk(disk)
+                        viewModel.activeSheet = .eraseDisk(disk, defaultScheme: .gpt)
                     }
                 }
                 .disabled(viewModel.selectedDisk == nil || (viewModel.selectedDisk?.isSystemDisk ?? true) || (viewModel.selectedDisk?.isSynthesizedAPFS ?? true))
