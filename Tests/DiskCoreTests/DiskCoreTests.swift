@@ -426,4 +426,32 @@ struct DiskCoreTests {
         let noEfiCmd = service.previewEraseDisk(disk: disks[0], scheme: .gpt, format: .exFAT, name: "MYUSB", noEFI: true)
         #expect(noEfiCmd == ["/usr/sbin/diskutil", "eraseDisk", "-noEFI", "ExFAT", "MYUSB", "GPTFormat", "disk5"])
     }
+
+    @Test("SemVer comparison and GitHub Release JSON update parser")
+    func onlineUpdateParser() throws {
+        #expect(SemVer("v0.2.8") > SemVer("0.2.0"))
+        #expect(SemVer("1.0.0") > SemVer("0.9.99"))
+        #expect(SemVer("v0.2.0") == SemVer("0.2.0"))
+
+        let json = """
+        {
+            "tag_name": "v0.2.8",
+            "name": "DiskLang v0.2.8 (macOS Universal)",
+            "body": "Added online auto-update!",
+            "html_url": "https://github.com/vvlang/DiskLang/releases/tag/v0.2.8",
+            "assets": [
+                {
+                    "name": "DiskLang-0.2.8-macOS-universal.dmg",
+                    "size": 5242880,
+                    "browser_download_url": "https://github.com/vvlang/DiskLang/releases/download/v0.2.8/DiskLang-0.2.8-macOS-universal.dmg"
+                }
+            ]
+        }
+        """
+        let info = try AppUpdateService.parseGitHubReleaseJSON(Data(json.utf8))
+        #expect(info.version == "0.2.8")
+        #expect(info.dmgFileName == "DiskLang-0.2.8-macOS-universal.dmg")
+        #expect(info.dmgSizeBytes == 5_242_880)
+        #expect(info.dmgDownloadURL?.absoluteString.hasSuffix(".dmg") == true)
+    }
 }

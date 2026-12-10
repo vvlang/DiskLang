@@ -41,6 +41,7 @@ enum DemoScreenshotRenderer {
         window.backgroundColor = NSColor(calibratedRed: 0.11, green: 0.12, blue: 0.14, alpha: 1.0)
         let root = view
             .environment(AppSettings.shared)
+            .environment(UpdateController.shared)
             .frame(width: size.width, height: size.height)
             .background(Color(nsColor: .windowBackgroundColor))
             .preferredColorScheme(.dark)

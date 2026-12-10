@@ -4,6 +4,7 @@ import DiskCore
 
 struct ContentView: View {
     @Environment(AppSettings.self) private var settings
+    @Environment(UpdateController.self) private var updater
     @State var viewModel = DiskViewModel()
     @State private var pendingDeletePartition: PartitionItem?
     @State private var pendingZeroDisk: DiskDevice?
@@ -17,6 +18,12 @@ struct ContentView: View {
         }
         .toolbar {
             toolbarItems
+        }
+        .sheet(isPresented: Binding(
+            get: { updater.isSheetPresented },
+            set: { updater.isSheetPresented = $0 }
+        )) {
+            UpdateSheetView(updater: updater)
         }
         .sheet(item: $viewModel.activeSheet) { sheet in
             switch sheet {
@@ -216,6 +223,27 @@ struct ContentView: View {
                 .frame(width: 520)
 
                 Spacer()
+
+                if let rel = updater.availableRelease {
+                    Button {
+                        updater.isSheetPresented = true
+                    } label: {
+                        Label(settings.t("新版本 \(rel.tagName)", "Update \(rel.tagName)"), systemImage: "arrow.down.circle.fill")
+                            .font(.caption.bold())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+                    .controlSize(.small)
+                } else {
+                    Button {
+                        Task { await updater.checkForUpdates(presentSheet: true) }
+                    } label: {
+                        Label(settings.t("检查更新", "Updates"), systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
 
                 Button {
                     settings.toggleLanguage()

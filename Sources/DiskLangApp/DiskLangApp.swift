@@ -1,9 +1,11 @@
 import SwiftUI
 import AppKit
+import DiskCore
 
 @main
 struct DiskLangApp: App {
     @State private var settings = AppSettings.shared
+    @State private var updater = UpdateController.shared
 
     init() {
         let args = CommandLine.arguments
@@ -21,8 +23,12 @@ struct DiskLangApp: App {
         WindowGroup(settings.t("DiskLang — macOS 硬盘分区管理器", "DiskLang — macOS Disk & Partition Manager")) {
             ContentView()
                 .environment(settings)
+                .environment(updater)
                 .preferredColorScheme(settings.appearance.colorScheme)
                 .frame(minWidth: 1020, minHeight: 680)
+                .onAppear {
+                    updater.checkSilentlyOnLaunch()
+                }
         }
         .windowToolbarStyle(.unified)
         .commands {
@@ -31,7 +37,7 @@ struct DiskLangApp: App {
                     NSApplication.shared.orderFrontStandardAboutPanel(
                         options: [
                             .applicationName: "DiskLang",
-                            .applicationVersion: "0.2.0",
+                            .applicationVersion: AppUpdateService.currentAppVersion,
                             .version: "2",
                             .credits: NSAttributedString(
                                 string: settings.t(
@@ -46,6 +52,10 @@ struct DiskLangApp: App {
                             NSApplication.AboutPanelOptionKey(rawValue: "Copyright"): "Copyright © 2026 AIYeon. All rights reserved."
                         ]
                     )
+                }
+                Divider()
+                Button(settings.t("检查更新…", "Check for Updates…")) {
+                    Task { await updater.checkForUpdates(presentSheet: true) }
                 }
             }
 
