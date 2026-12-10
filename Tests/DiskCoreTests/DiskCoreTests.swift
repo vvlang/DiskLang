@@ -383,4 +383,40 @@ struct DiskCoreTests {
         let rows = SmartHealthService.buildNVMeAttributeRows(decoded)
         #expect(rows.count == 18)
     }
+
+    @Test("Parse Superfloppy (partitionless whole-disk) USB flash drive without showing unallocated")
+    func parseSuperfloppyUSBDrive() throws {
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>AllDisksAndPartitions</key>
+            <array>
+                <dict>
+                    <key>Content</key>
+                    <string>Windows_FAT_32</string>
+                    <key>DeviceIdentifier</key>
+                    <string>disk5</string>
+                    <key>MountPoint</key>
+                    <string>/Volumes/MYUSB</string>
+                    <key>Size</key>
+                    <integer>31457280000</integer>
+                    <key>VolumeName</key>
+                    <string>MYUSB</string>
+                </dict>
+            </array>
+        </dict>
+        </plist>
+        """
+        let data = try #require(xml.data(using: .utf8))
+        let disks = try DiskUtilParser.parseDiskList(plistData: data)
+        #expect(disks.count == 1)
+        #expect(disks[0].scheme == .superfloppy)
+        #expect(disks[0].partitions.count == 1)
+        #expect(disks[0].unallocatedBytes == 0)
+        #expect(disks[0].partitions[0].volumeName == "MYUSB")
+        #expect(disks[0].partitions[0].mountPoint == "/Volumes/MYUSB")
+        #expect(disks[0].partitions[0].category == .exfatOrFat)
+    }
 }

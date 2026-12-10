@@ -85,12 +85,39 @@ public enum DiskUtilParser {
             let isInternal = info?.isInternal ?? false
             let isRemovable = info?.isRemovable ?? false
 
-            let parsedPartitions = rawPartitions.compactMap { dict -> PartitionItem? in
+            var parsedPartitions = rawPartitions.compactMap { dict -> PartitionItem? in
                 parsePartitionDict(dict, infoByDevice: infoByDevice, isInternal: isInternal, isAPFSVolume: false)
             }
 
             let parsedAPFSVolumes = rawAPFSVolumes.compactMap { dict -> PartitionItem? in
                 parsePartitionDict(dict, infoByDevice: infoByDevice, isInternal: isInternal, isAPFSVolume: true)
+            }
+
+            // Handle "Superfloppy" whole-disk formatted USB drives (no MBR/GPT partition table:
+            // `Partitions` is empty, while the whole disk itself holds a mountable FAT32/ExFAT/NTFS/HFS+ volume).
+            if parsedPartitions.isEmpty && parsedAPFSVolumes.isEmpty && !isSynthesizedAPFS {
+                let wholeMount = (entry["MountPoint"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? info?.mountPoint
+                let wholeVolName = (entry["VolumeName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let wholeFS = info?.filesystemName
+                let isSchemeOnly = content.isEmpty || content.contains("partition_scheme")
+                if wholeMount != nil || wholeVolName != nil || (wholeFS != nil && !(wholeFS?.isEmpty ?? true)) || !isSchemeOnly {
+                    let wholePart = PartitionItem(
+                        deviceIdentifier: devId,
+                        volumeName: wholeVolName ?? info?.mediaName ?? devId,
+                        content: content.isEmpty ? (wholeFS ?? "Whole-Disk Volume") : content,
+                        filesystemType: wholeFS ?? (content.isEmpty ? nil : content),
+                        sizeBytes: info?.totalSize ?? size,
+                        freeBytes: info?.freeSpace,
+                        mountPoint: wholeMount,
+                        diskUUID: entry["DiskUUID"] as? String ?? info?.diskUUID,
+                        volumeUUID: entry["VolumeUUID"] as? String ?? info?.volumeUUID,
+                        isInternal: isInternal,
+                        isSystemProtected: wholeMount == "/",
+                        isAPFSVolume: false,
+                        apfsRoles: []
+                    )
+                    parsedPartitions = [wholePart]
+                }
             }
 
             let isSystemDisk = parsedPartitions.contains(where: { $0.isSystemProtected })

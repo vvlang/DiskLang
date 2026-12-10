@@ -5,6 +5,7 @@ public enum PartitionScheme: String, Sendable, Codable, CaseIterable {
     case gpt = "GUID_partition_scheme"
     case mbr = "FDisk_partition_scheme"
     case apm = "Apple_partition_scheme"
+    case superfloppy = "Superfloppy"
     case unknown = "Unknown"
 
     public var displayName: String {
@@ -12,6 +13,7 @@ public enum PartitionScheme: String, Sendable, Codable, CaseIterable {
         case .gpt: return "GPT (GUID)"
         case .mbr: return "MBR (FDisk)"
         case .apm: return "APM"
+        case .superfloppy: return "无分区表 (Superfloppy)"
         case .unknown: return "未知"
         }
     }
@@ -27,6 +29,8 @@ public enum PartitionScheme: String, Sendable, Codable, CaseIterable {
             self = .mbr
         } else if content.contains("Apple_partition") {
             self = .apm
+        } else if content.contains("Windows_FAT") || content.contains("DOS_FAT") || content.contains("ExFAT") || content.contains("Windows_NTFS") || content.contains("Apple_HFS") {
+            self = .superfloppy
         } else {
             self = .unknown
         }
@@ -87,7 +91,8 @@ public enum PartitionCategory: String, Sendable, Codable {
         if lowerContent.contains("hfs") || lowerFS.contains("hfs") { return .hfs }
         if lowerFS.contains("ntfs") || lowerContent.contains("ntfs") { return .ntfs }
         if lowerFS.contains("exfat") || lowerFS.contains("msdos") || lowerFS.contains("fat")
-            || lowerContent.contains("microsoft basic data") || lowerContent.contains("dos_fat") {
+            || lowerContent.contains("microsoft basic data") || lowerContent.contains("dos_fat")
+            || lowerContent.contains("windows_fat") || lowerContent.contains("exfat") {
             return .exfatOrFat
         }
         if lowerContent.contains("linux") || lowerFS.contains("ext") { return .linux }
