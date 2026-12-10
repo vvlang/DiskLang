@@ -1,4 +1,5 @@
 import Foundation
+import CSMARTBridge
 
 /// High-level disk discovery and partition management engine.
 public final class DiskManagerService: Sendable {
@@ -55,11 +56,40 @@ public final class DiskManagerService: Sendable {
             }
         }
 
-        return try DiskUtilParser.parseDiskList(
+        let parsed = try DiskUtilParser.parseDiskList(
             plistData: listOutput.stdoutData,
             infoByDevice: infoMap,
             virtualImagePaths: virtualImagePaths
         )
+
+        // Enrich each disk with fast native IOKit TRIM / UNMAP capability
+        return parsed.map { disk in
+            let trimStatus: Bool?
+            if disk.isVirtual {
+                trimStatus = nil
+            } else {
+                let code = disk.deviceIdentifier.withCString { diskcraft_check_trim_support($0) }
+                trimStatus = (code == 1) ? true : (code == 0 ? false : nil)
+            }
+            return DiskDevice(
+                deviceIdentifier: disk.deviceIdentifier,
+                mediaName: disk.mediaName,
+                sizeBytes: disk.sizeBytes,
+                content: disk.content,
+                isInternal: disk.isInternal,
+                isVirtual: disk.isVirtual,
+                isSynthesizedAPFS: disk.isSynthesizedAPFS,
+                isWholeDisk: disk.isWholeDisk,
+                isRemovable: disk.isRemovable,
+                isSystemDisk: disk.isSystemDisk,
+                busProtocol: disk.busProtocol,
+                blockSize: disk.blockSize,
+                partitions: disk.partitions,
+                apfsVolumes: disk.apfsVolumes,
+                backingImagePath: disk.backingImagePath,
+                trimSupported: trimStatus
+            )
+        }
     }
 
     // MARK: - Command Builders (for Dry-Run Preview & Execution)

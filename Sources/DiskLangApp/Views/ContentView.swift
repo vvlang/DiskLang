@@ -359,6 +359,13 @@ struct ContentView: View {
                     Label(disk.scheme.displayName, systemImage: "tablecells")
                     Label(disk.busProtocol, systemImage: "cable.connector")
                     Label("\(disk.blockSize) B/\(settings.t("扇区", "sector"))", systemImage: "square.grid.2x2")
+                    if let trim = disk.trimSupported {
+                        Label(
+                            trim ? settings.t("TRIM 支持", "TRIM: Yes") : settings.t("TRIM 不支持", "TRIM: No"),
+                            systemImage: trim ? "checkmark.circle.fill" : "minus.circle"
+                        )
+                        .foregroundStyle(trim ? .green : .secondary)
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

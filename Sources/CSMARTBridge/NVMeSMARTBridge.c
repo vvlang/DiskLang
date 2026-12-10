@@ -69,7 +69,51 @@ static uint64_t dict_u64(CFDictionaryRef dict, CFStringRef key) {
     return 0;
 }
 
+static bool dict_bool(CFDictionaryRef dict, CFStringRef key) {
+    CFTypeRef val = CFDictionaryGetValue(dict, key);
+    if (!val || CFGetTypeID(val) != CFBooleanGetTypeID()) return false;
+    return CFBooleanGetValue((CFBooleanRef)val);
+}
+
+static void populate_storage_features(io_registry_entry_t media, NVMeSMARTBridgeResult *out) {
+    CFTypeRef featRef = IORegistryEntrySearchCFProperty(
+        media,
+        kIOServicePlane,
+        CFSTR("IOStorageFeatures"),
+        kCFAllocatorDefault,
+        kIORegistryIterateRecursively | kIORegistryIterateParents
+    );
+    if (featRef) {
+        if (CFGetTypeID(featRef) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef d = (CFDictionaryRef)featRef;
+            out->hasStorageFeatures = true;
+            out->trimUnmapSupported = dict_bool(d, CFSTR("Unmap"));
+            out->queuedFlushSupported = dict_bool(d, CFSTR("QueuedFlush"));
+        }
+        CFRelease(featRef);
+    }
+
+    // Also check explicit "TRIM Support" boolean if present on parent controller/protocol
+    if (!out->trimUnmapSupported) {
+        CFTypeRef trimRef = IORegistryEntrySearchCFProperty(
+            media,
+            kIOServicePlane,
+            CFSTR("TRIM Support"),
+            kCFAllocatorDefault,
+            kIORegistryIterateRecursively | kIORegistryIterateParents
+        );
+        if (trimRef) {
+            if (CFGetTypeID(trimRef) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)trimRef)) {
+                out->hasStorageFeatures = true;
+                out->trimUnmapSupported = true;
+            }
+            CFRelease(trimRef);
+        }
+    }
+}
+
 static void populate_usb_and_io_stats(io_registry_entry_t media, NVMeSMARTBridgeResult *out) {
+    populate_storage_features(media, out);
     // 1. USB & SCSI descriptors via parent search
     uint64_t vid = 0, pid = 0, bcd = 0, spd = 0;
     if (read_cfnumber_u64(media, CFSTR("idVendor"), &vid) &&
@@ -237,4 +281,20 @@ NVMeSMARTBridgeResult diskcraft_read_nvme_smart(const char *bsdName) {
                  "设备 %s 未暴露原生 NVMe SMART 接口（macOS IOUSBMassStorageDriver 屏蔽了普通 USB 硬盘盒的 S.M.A.R.T. 透传）", bsdName);
     }
     return result;
+}
+
+int diskcraft_check_trim_support(const char *bsdName) {
+    if (!bsdName || bsdName[0] == '\0') return -1;
+    CFMutableDictionaryRef matching = IOBSDNameMatching(kIOMainPortDefault, 0, bsdName);
+    if (!matching) return -1;
+    io_service_t media = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+    if (!media) return -1;
+
+    NVMeSMARTBridgeResult tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    populate_storage_features(media, &tmp);
+    IOObjectRelease(media);
+
+    if (!tmp.hasStorageFeatures) return 0;
+    return tmp.trimUnmapSupported ? 1 : 0;
 }

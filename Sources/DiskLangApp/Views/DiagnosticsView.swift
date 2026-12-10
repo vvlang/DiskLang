@@ -170,6 +170,13 @@ struct DiagnosticsView: View {
                                 if let sn = report.serialNumber {
                                     Text("S/N: \(sn)").foregroundStyle(.secondary)
                                 }
+                                if let trim = report.trimSupported {
+                                    Label(
+                                        trim ? settings.t("TRIM 支持", "TRIM: Yes") : settings.t("TRIM 不支持", "TRIM: No"),
+                                        systemImage: trim ? "checkmark.circle.fill" : "minus.circle"
+                                    )
+                                    .foregroundStyle(trim ? .green : .orange)
+                                }
                             }
                             .font(.caption)
                         }

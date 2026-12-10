@@ -183,6 +183,7 @@ public struct DiskDevice: Identifiable, Hashable, Sendable, Codable {
     public let partitions: [PartitionItem]
     public let apfsVolumes: [PartitionItem]
     public let backingImagePath: String? // Non-nil for virtual .dmg disks
+    public let trimSupported: Bool?      // macOS IOKit IOStorageFeatures["Unmap"] (TRIM)
 
     public var deviceNode: String { "/dev/\(deviceIdentifier)" }
     public var rawDeviceNode: String { "/dev/r\(deviceIdentifier)" }
@@ -213,7 +214,8 @@ public struct DiskDevice: Identifiable, Hashable, Sendable, Codable {
         blockSize: UInt32 = 512,
         partitions: [PartitionItem] = [],
         apfsVolumes: [PartitionItem] = [],
-        backingImagePath: String? = nil
+        backingImagePath: String? = nil,
+        trimSupported: Bool? = nil
     ) {
         self.id = deviceIdentifier
         self.deviceIdentifier = deviceIdentifier
@@ -232,6 +234,7 @@ public struct DiskDevice: Identifiable, Hashable, Sendable, Codable {
         self.partitions = partitions
         self.apfsVolumes = apfsVolumes
         self.backingImagePath = backingImagePath
+        self.trimSupported = trimSupported
     }
 }
 

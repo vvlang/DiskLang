@@ -65,6 +65,7 @@ public struct SmartHealthReport: Sendable {
     public let totalBytesWritten: UInt64?
     public let totalBytesRead: UInt64?
     public let mediaErrors: Int?
+    public let trimSupported: Bool?
     public let dataSource: String
     public let attributes: [SmartAttributeItem]
 }
@@ -117,12 +118,18 @@ public final class SmartHealthService: Sendable {
         var totalRead: UInt64?
         var mediaErrors: Int?
         var healthScore: Int?
+        var trimSupported: Bool? = disk.trimSupported
         var source = "macOS diskutil"
 
         // 2. Native IOKit IONVMeSMARTInterface + USB/SCSI descriptors + IOBlockStorageDriver statistics
         if !disk.isVirtual {
             let bridgeRes = physicalID.withCString { cStr in
                 diskcraft_read_nvme_smart(cStr)
+            }
+            if bridgeRes.hasStorageFeatures {
+                trimSupported = bridgeRes.trimUnmapSupported
+            } else if trimSupported == nil {
+                trimSupported = false
             }
             if bridgeRes.success {
                 source = "macOS IOKit (IONVMeSMARTInterface 原生直读)"
@@ -227,6 +234,15 @@ public final class SmartHealthService: Sendable {
         }
 
         // Append general device & hardware metadata rows
+        if let trim = trimSupported {
+            attributes.append(SmartAttributeItem(
+                code: "TRIM",
+                name: "TRIM / UNMAP 支持",
+                value: trim ? "支持 (macOS 内核已启用 UNMAP)" : "不支持 / 未启用 (当前 USB 或控制器未开放)",
+                rawValue: trim ? "Unmap=Yes" : "Unmap=No",
+                status: trim ? "正常" : "注意"
+            ))
+        }
         attributes.append(contentsOf: [
             SmartAttributeItem(code: "SYS", name: "S.M.A.R.T. 系统状态", value: smartStatus, rawValue: physicalID, status: smartStatus == "Verified" ? "健康" : "注意"),
             SmartAttributeItem(code: "SYS", name: "介质类型", value: isSSD == true ? "固态硬盘 (SSD)" : (isSSD == false ? "机械硬盘 (HDD)" : "NVMe / 存储介质"), rawValue: bus),
@@ -264,6 +280,7 @@ public final class SmartHealthService: Sendable {
             totalBytesWritten: totalWritten,
             totalBytesRead: totalRead,
             mediaErrors: mediaErrors,
+            trimSupported: trimSupported,
             dataSource: source,
             attributes: attributes
         )

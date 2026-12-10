@@ -134,6 +134,14 @@ struct InspectorTabsView: View {
                     infoCell(settings.t("总线协议", "Bus Protocol"), disk.busProtocol)
                     infoCell(settings.t("逻辑扇区大小", "Block Size"), "\(disk.blockSize) Bytes")
                     infoCell(settings.t("未分配空间", "Unallocated"), ByteFormat.string(from: disk.unallocatedBytes))
+                    if let trim = disk.trimSupported {
+                        infoCell(
+                            settings.t("TRIM / UNMAP 支持", "TRIM / UNMAP"),
+                            trim
+                                ? settings.t("支持 (已启用)", "Supported (Enabled)")
+                                : settings.t("不支持 / 未启用", "Not Supported")
+                        )
+                    }
                     infoCell(
                         settings.t("磁盘属性", "Disk Type"),
                         disk.isVirtual

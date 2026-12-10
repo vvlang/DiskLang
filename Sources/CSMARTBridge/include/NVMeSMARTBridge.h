@@ -40,11 +40,20 @@ typedef struct {
     uint64_t errorsWritten;
     uint64_t retriesRead;
     uint64_t retriesWritten;
+
+    // IOStorageFeatures (TRIM / UNMAP capability reported by macOS kernel)
+    bool hasStorageFeatures;
+    bool trimUnmapSupported;
+    bool queuedFlushSupported;
 } NVMeSMARTBridgeResult;
 
 /// Queries the native macOS IOKit `IONVMeSMARTInterface`, USB/SCSI descriptors,
-/// and `IOBlockStorageDriver` live I/O statistics for the given BSD disk name (e.g. "disk0", "disk4").
+/// `IOBlockStorageDriver` live I/O statistics, and TRIM/UNMAP support for the given BSD disk name.
 NVMeSMARTBridgeResult diskcraft_read_nvme_smart(const char *bsdName);
+
+/// Fast lightweight check for macOS kernel TRIM / UNMAP support (`IOStorageFeatures["Unmap"]`).
+/// Returns: 1 = Supported, 0 = Not Supported, -1 = Unknown.
+int diskcraft_check_trim_support(const char *bsdName);
 
 #ifdef __cplusplus
 }
