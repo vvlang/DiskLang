@@ -192,4 +192,110 @@ public final class AppUpdateService: Sendable {
         onProgress(1.0, received, expectedLength > 0 ? expectedLength : received)
         return destination
     }
+
+    /// Silently mounts a downloaded `.dmg`, locates `DiskLang.app` inside it, spawns a detached
+    /// shell updater that waits for `currentPID` to exit, atomically replaces `targetAppURL`
+    /// (with rollback + automatic admin elevation if needed), cleans up the DMG, and relaunches DiskLang!
+    public func prepareInstallAndRelaunch(
+        dmgURL: URL,
+        targetAppURL: URL,
+        currentPID: Int32 = ProcessInfo.processInfo.processIdentifier
+    ) async throws {
+        // 1. Silently attach the DMG without opening a Finder window
+        let runner = CommandRunner()
+        let attachOut = try await runner.run(
+            executable: "/usr/bin/hdiutil",
+            arguments: ["attach", "-nobrowse", "-noautoopen", "-plist", dmgURL.path],
+            recordLog: false
+        )
+
+        guard let mountPoint = Self.parseMountedVolumePath(plistData: attachOut.stdoutData) else {
+            throw DiskCoreError.parseFailed("挂载更新镜像失败：未能解析挂载路径")
+        }
+
+        let mountURL = URL(fileURLWithPath: mountPoint, isDirectory: true)
+        let candidateApp = mountURL.appendingPathComponent("DiskLang.app")
+        let sourceAppURL: URL
+        if FileManager.default.fileExists(atPath: candidateApp.path) {
+            sourceAppURL = candidateApp
+        } else if let found = (try? FileManager.default.contentsOfDirectory(at: mountURL, includingPropertiesForKeys: nil))?
+            .first(where: { $0.pathExtension == "app" }) {
+            sourceAppURL = found
+        } else {
+            _ = try? await runner.run(executable: "/usr/bin/hdiutil", arguments: ["detach", mountPoint, "-force"], recordLog: false)
+            throw DiskCoreError.parseFailed("更新镜像中未找到 DiskLang.app")
+        }
+
+        // 2. Write detached self-updater script into /tmp
+        let scriptURL = URL(fileURLWithPath: "/tmp/disklang_apply_update_\(currentPID).sh")
+        let script = """
+        #!/usr/bin/env bash
+        set -euo pipefail
+        OLD_PID="$1"
+        SRC_APP="$2"
+        DST_APP="$3"
+        MOUNT_POINT="$4"
+        DMG_PATH="$5"
+
+        # Wait up to 15s for current DiskLang process to exit cleanly
+        for _ in $(seq 1 75); do
+          kill -0 "$OLD_PID" 2>/dev/null || break
+          sleep 0.2
+        done
+
+        PARENT_DIR="$(dirname "$DST_APP")"
+        if [ -w "$PARENT_DIR" ] && { [ ! -e "$DST_APP" ] || [ -w "$DST_APP" ]; }; then
+          rm -rf "${DST_APP}.old"
+          if [ -e "$DST_APP" ]; then
+            mv "$DST_APP" "${DST_APP}.old"
+          fi
+          if ditto "$SRC_APP" "$DST_APP"; then
+            xattr -cr "$DST_APP" 2>/dev/null || true
+            chmod 755 "$DST_APP/Contents/MacOS/DiskLang" 2>/dev/null || true
+            rm -rf "${DST_APP}.old"
+          else
+            if [ -e "${DST_APP}.old" ]; then
+              mv "${DST_APP}.old" "$DST_APP"
+            fi
+            hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
+            exit 1
+          fi
+        else
+          # Escape single quotes for AppleScript shell execution when /Applications requires admin rights
+          ESC_SRC="${SRC_APP//\\'/\\\\\\'}"
+          ESC_DST="${DST_APP//\\'/\\\\\\'}"
+          osascript -e "do shell script \\"rm -rf '${ESC_DST}.old' && ([ -e '${ESC_DST}' ] && mv '${ESC_DST}' '${ESC_DST}.old' || true) && ditto '${ESC_SRC}' '${ESC_DST}' && xattr -cr '${ESC_DST}' && chmod 755 '${ESC_DST}/Contents/MacOS/DiskLang' && rm -rf '${ESC_DST}.old'\\" with administrator privileges"
+        fi
+
+        hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
+        rm -f "$DMG_PATH"
+        rm -f "$0"
+        open -n "$DST_APP"
+        """
+
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+        // 3. Launch detached updater process (survives app termination)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+        proc.arguments = [scriptURL.path, "\(currentPID)", sourceAppURL.path, targetAppURL.path, mountPoint, dmgURL.path]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+    }
+
+    public static func parseMountedVolumePath(plistData: Data) -> String? {
+        guard let root = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+              let entities = root["system-entities"] as? [[String: Any]] else {
+            return nil
+        }
+        for entity in entities {
+            if let mp = entity["mount-point"] as? String, !mp.isEmpty {
+                return mp
+            }
+        }
+        return nil
+    }
 }

@@ -13,16 +13,26 @@ public final class UpdateController {
     public var isSheetPresented = false
     public var isChecking = false
     public var isDownloading = false
+    public var isInstalling = false
     public var downloadProgress: Double = 0
     public var downloadedBytes: Int64 = 0
     public var totalBytes: Int64 = 0
-    public var downloadedDMGURL: URL?
+    public var installStageText: String = ""
     public var availableRelease: ReleaseUpdateInfo?
     public var statusText: String?
     public var errorText: String?
 
     public var currentVersion: String { AppUpdateService.currentAppVersion }
     public var hasUpdate: Bool { availableRelease != nil }
+
+    /// Resolves the target `.app` bundle path to replace in-place.
+    public var targetInstallAppURL: URL {
+        let bundleURL = Bundle.main.bundleURL
+        if bundleURL.pathExtension == "app" {
+            return bundleURL
+        }
+        return URL(fileURLWithPath: "/Applications/DiskLang.app")
+    }
 
     public func checkSilentlyOnLaunch() {
         Task {
@@ -58,18 +68,22 @@ public final class UpdateController {
         isChecking = false
     }
 
-    public func startDownload() {
+    /// Downloads the latest DMG, silently mounts it, swaps the `.app` bundle, and relaunches DiskLang automatically.
+    public func downloadInstallAndRelaunch() {
         guard let release = availableRelease, let url = release.dmgDownloadURL else { return }
         let fileName = release.dmgFileName ?? "DiskLang-\(release.version)-macOS-universal.dmg"
         downloadTask?.cancel()
         isDownloading = true
+        isInstalling = false
         downloadProgress = 0
         downloadedBytes = 0
         totalBytes = Int64(release.dmgSizeBytes ?? 0)
-        downloadedDMGURL = nil
         errorText = nil
+        installStageText = AppSettings.shared.t("正在下载更新包…", "Downloading update…")
 
         let svc = service
+        let targetApp = targetInstallAppURL
+
         downloadTask = Task {
             do {
                 let savedURL = try await svc.downloadDMG(from: url, fileName: fileName) { frac, recv, total in
@@ -79,15 +93,28 @@ public final class UpdateController {
                         if total > 0 { self.totalBytes = total }
                     }
                 }
-                self.downloadedDMGURL = savedURL
                 self.isDownloading = false
+                self.isInstalling = true
                 self.downloadProgress = 1.0
-                // Automatically mount/open the downloaded DMG installer
-                NSWorkspace.shared.open(savedURL)
+                self.installStageText = AppSettings.shared.t(
+                    "正在挂载镜像并准备重启自动安装到 \(targetApp.path)…",
+                    "Mounting image and preparing auto-install & relaunch…"
+                )
+
+                try await svc.prepareInstallAndRelaunch(
+                    dmgURL: savedURL,
+                    targetAppURL: targetApp
+                )
+
+                // Terminate current instance so the detached updater replaces the bundle and relaunches the new version
+                try? await Task.sleep(for: .milliseconds(250))
+                NSApplication.shared.terminate(nil)
             } catch is CancellationError {
                 self.isDownloading = false
+                self.isInstalling = false
             } catch {
                 self.isDownloading = false
+                self.isInstalling = false
                 self.errorText = error.localizedDescription
             }
         }
@@ -96,6 +123,7 @@ public final class UpdateController {
     public func cancelDownload() {
         downloadTask?.cancel()
         isDownloading = false
+        isInstalling = false
     }
 }
 
@@ -114,9 +142,13 @@ struct UpdateSheetView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(settings.t("DiskLang 在线更新", "DiskLang Software Update"))
                         .font(.title3.bold())
-                    Text(settings.t("当前版本：v\(updater.currentVersion)", "Current Version: v\(updater.currentVersion)"))
-                        .font(.caption)
+                    Text(settings.t(
+                        "当前版本：v\(updater.currentVersion) · 安装路径：\(updater.targetInstallAppURL.path)",
+                        "Current: v\(updater.currentVersion) · Install Path: \(updater.targetInstallAppURL.path)"
+                    ))
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Spacer()
             }
@@ -132,7 +164,7 @@ struct UpdateSheetView: View {
                 .frame(maxWidth: .infinity, minHeight: 110)
             } else if let error = updater.errorText {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(settings.t("检查或下载失败", "Update Failed"), systemImage: "exclamationmark.triangle.fill")
+                    Label(settings.t("检查或安装失败", "Update Failed"), systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
                         .font(.headline)
                     Text(error)
@@ -168,32 +200,25 @@ struct UpdateSheetView: View {
                     .background(Color(nsColor: .controlBackgroundColor))
                     .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                    if updater.isDownloading {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ProgressView(value: updater.downloadProgress)
+                    if updater.isDownloading || updater.isInstalling {
+                        VStack(alignment: .leading, spacing: 5) {
+                            if updater.isInstalling {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                ProgressView(value: updater.downloadProgress)
+                            }
                             HStack {
-                                Text(settings.t("正在下载安装包…", "Downloading installer…"))
+                                Text(updater.installStageText)
                                 Spacer()
-                                Text("\(ByteFormat.string(from: UInt64(max(0, updater.downloadedBytes)))) / \(ByteFormat.string(from: UInt64(max(0, updater.totalBytes))))")
-                                    .monospacedDigit()
+                                if updater.isDownloading {
+                                    Text("\(ByteFormat.string(from: UInt64(max(0, updater.downloadedBytes)))) / \(ByteFormat.string(from: UInt64(max(0, updater.totalBytes))))")
+                                        .monospacedDigit()
+                                }
                             }
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         }
-                    } else if let dmg = updater.downloadedDMGURL {
-                        HStack(spacing: 8) {
-                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                            Text(settings.t("已下载并打开安装包：\(dmg.lastPathComponent)", "Downloaded & opened: \(dmg.lastPathComponent)"))
-                                .font(.caption)
-                            Spacer()
-                            Button(settings.t("在访达中显示", "Reveal")) {
-                                NSWorkspace.shared.activateFileViewerSelecting([dmg])
-                            }
-                            .controlSize(.small)
-                        }
-                        .padding(8)
-                        .background(Color.green.opacity(0.1))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
                 }
             } else if let status = updater.statusText {
@@ -209,9 +234,10 @@ struct UpdateSheetView: View {
 
             HStack {
                 if let release = updater.availableRelease {
-                    Button(settings.t("在浏览器打开 Release", "Open in Browser")) {
+                    Button(settings.t("在浏览器查看 Release", "View on GitHub")) {
                         NSWorkspace.shared.open(release.htmlURL)
                     }
+                    .disabled(updater.isInstalling)
                 } else {
                     Button(settings.t("重新检查", "Check Again")) {
                         Task { await updater.checkForUpdates(presentSheet: true) }
@@ -222,14 +248,14 @@ struct UpdateSheetView: View {
                 Spacer()
 
                 if updater.isDownloading {
-                    Button(settings.t("取消下载", "Cancel Download"), role: .cancel) {
+                    Button(settings.t("取消下载", "Cancel"), role: .cancel) {
                         updater.cancelDownload()
                     }
-                } else {
-                    Button(settings.t("关闭", "Close")) { dismiss() }
+                } else if !updater.isInstalling {
+                    Button(settings.t("稍后", "Later")) { dismiss() }
                     if updater.availableRelease?.dmgDownloadURL != nil {
-                        Button(settings.t("立即下载并打开 (.dmg)", "Download & Open (.dmg)")) {
-                            updater.startDownload()
+                        Button(settings.t("下载并重启自动安装", "Install & Relaunch")) {
+                            updater.downloadInstallAndRelaunch()
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -237,6 +263,6 @@ struct UpdateSheetView: View {
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 500)
     }
 }
