@@ -267,11 +267,16 @@ struct ContentView: View {
 
             // Status / Error Banners
             if let error = viewModel.errorMessage {
-                banner(text: error, color: .red, icon: "exclamationmark.triangle.fill") {
+                banner(
+                    text: error,
+                    color: .red,
+                    icon: "exclamationmark.triangle.fill",
+                    showFDAButton: error.contains("完全磁盘访问权限") || error.contains("Operation not permitted")
+                ) {
                     viewModel.errorMessage = nil
                 }
             } else if let status = viewModel.statusMessage {
-                banner(text: status, color: .green, icon: "checkmark.circle.fill") {
+                banner(text: status, color: .green, icon: "checkmark.circle.fill", showFDAButton: false) {
                     viewModel.statusMessage = nil
                 }
             }
@@ -866,14 +871,23 @@ struct ContentView: View {
             .clipShape(Capsule())
     }
 
-    private func banner(text: String, color: Color, icon: String, onDismiss: @escaping () -> Void) -> some View {
+    private func banner(text: String, color: Color, icon: String, showFDAButton: Bool = false, onDismiss: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
                 .foregroundStyle(color)
             Text(text)
                 .font(.caption)
-                .lineLimit(2)
+                .lineLimit(3)
             Spacer()
+            if showFDAButton {
+                Button(settings.t("打开完全磁盘访问设置", "Open Full Disk Access")) {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
             Button {
                 onDismiss()
             } label: {

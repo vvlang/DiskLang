@@ -330,7 +330,14 @@ public final class DiskManagerService: Sendable {
                 formatCmd = "/sbin/newfs_exfat -R -v \(vol) \(rdev)"
             }
             let atomicChain = "/usr/sbin/diskutil unmountDisk force \(dev) && /bin/dd if=/dev/zero of=\(rdev) bs=1m count=1 && \(formatCmd) && (/usr/sbin/diskutil mount \(dev) || true)"
-            _ = try await runner.runPrivilegedShell(command: atomicChain)
+            do {
+                _ = try await runner.runPrivilegedShell(command: atomicChain)
+            } catch DiskCoreError.commandFailed(_, _, let stderr)
+                where stderr.localizedCaseInsensitiveContains("Operation not permitted") {
+                throw DiskCoreError.rawAccessDenied(
+                    "macOS TCC 拦截了对原始设备 \(disk.rawDeviceNode) 的写入（Operation not permitted）。请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 DiskLang 后重启软件；或改选「MBR」/「GPT + 不创建 EFI (-noEFI)」无需额外权限即可创建单分区。"
+                )
+            }
             return
         }
 
