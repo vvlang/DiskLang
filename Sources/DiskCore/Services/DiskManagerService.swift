@@ -149,7 +149,7 @@ public final class DiskManagerService: Sendable {
             if format == .fat32 {
                 return ["/sbin/newfs_msdos", "-F", "32", "-v", name, disk.rawDeviceNode]
             }
-            return ["/sbin/newfs_exfat", "-v", name, disk.rawDeviceNode]
+            return ["/sbin/newfs_exfat", "-R", "-v", name, disk.rawDeviceNode]
         }
         let schemeToken = (scheme == .mbr) ? "MBRFormat" : "GPTFormat"
         if noEFI && scheme == .gpt {
@@ -314,24 +314,23 @@ public final class DiskManagerService: Sendable {
         }
 
         // Partitionless Superfloppy whole-disk volume (just like factory USB flash drives!)
+        // Execute unmount + wipe GPT/MBR header + newfs + mount atomically in ONE privileged shell call
+        // so macOS diskarbitrationd cannot auto-remount or lock the disk during the password prompt.
         if scheme == .superfloppy {
             guard format == .exFAT || format == .fat32 else {
                 throw DiskCoreError.invalidInput("无分区表独立分区 (Superfloppy) 仅支持 ExFAT 或 FAT32 格式")
             }
-            _ = try await runner.run(executable: "/usr/sbin/diskutil", arguments: ["unmountDisk", "force", disk.deviceIdentifier])
-            let newfsExec = (format == .fat32) ? "/sbin/newfs_msdos" : "/sbin/newfs_exfat"
-            let newfsArgs = (format == .fat32)
-                ? ["-F", "32", "-v", trimmed, disk.rawDeviceNode]
-                : ["-v", trimmed, disk.rawDeviceNode]
-            do {
-                _ = try await runner.run(executable: newfsExec, arguments: newfsArgs)
-            } catch DiskCoreError.commandFailed(_, _, let stderr)
-                where stderr.localizedCaseInsensitiveContains("permission")
-                || stderr.localizedCaseInsensitiveContains("denied")
-                || stderr.localizedCaseInsensitiveContains("operation not permitted") {
-                _ = try await runner.runPrivileged(executable: newfsExec, arguments: newfsArgs)
+            let dev = CommandRunner.shellEscape(disk.deviceNode)
+            let rdev = CommandRunner.shellEscape(disk.rawDeviceNode)
+            let vol = CommandRunner.shellEscape(trimmed)
+            let formatCmd: String
+            if format == .fat32 {
+                formatCmd = "/sbin/newfs_msdos -F 32 -v \(vol) \(rdev)"
+            } else {
+                formatCmd = "/sbin/newfs_exfat -R -v \(vol) \(rdev)"
             }
-            _ = try? await runner.run(executable: "/usr/sbin/diskutil", arguments: ["mount", disk.deviceIdentifier])
+            let atomicChain = "/usr/sbin/diskutil unmountDisk force \(dev) && /bin/dd if=/dev/zero of=\(rdev) bs=1m count=1 && \(formatCmd) && (/usr/sbin/diskutil mount \(dev) || true)"
+            _ = try await runner.runPrivilegedShell(command: atomicChain)
             return
         }
 

@@ -422,7 +422,7 @@ struct DiskCoreTests {
         // Verify standalone Superfloppy & GPT -noEFI command previews
         let service = DiskManagerService()
         let sfCmd = service.previewEraseDisk(disk: disks[0], scheme: .superfloppy, format: .exFAT, name: "MYUSB")
-        #expect(sfCmd == ["/sbin/newfs_exfat", "-v", "MYUSB", "/dev/rdisk5"])
+        #expect(sfCmd == ["/sbin/newfs_exfat", "-R", "-v", "MYUSB", "/dev/rdisk5"])
         let noEfiCmd = service.previewEraseDisk(disk: disks[0], scheme: .gpt, format: .exFAT, name: "MYUSB", noEFI: true)
         #expect(noEfiCmd == ["/usr/sbin/diskutil", "eraseDisk", "-noEFI", "ExFAT", "MYUSB", "GPTFormat", "disk5"])
     }

@@ -94,7 +94,12 @@ public actor CommandRunner {
     /// In production builds, this can be replaced with an SMAppService XPC Privileged Helper.
     public func runPrivileged(executable: String, arguments: [String]) throws -> CommandOutput {
         let escapedArgs = ([executable] + arguments).map { Self.shellEscape($0) }.joined(separator: " ")
-        let appleScript = "do shell script \"\(Self.appleScriptEscape(escapedArgs))\" with administrator privileges"
+        return try runPrivilegedShell(command: escapedArgs)
+    }
+
+    /// Run a pre-escaped shell command chain atomically with macOS administrator privileges.
+    public func runPrivilegedShell(command: String) throws -> CommandOutput {
+        let appleScript = "do shell script \"\(Self.appleScriptEscape(command))\" with administrator privileges"
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -116,7 +121,7 @@ public actor CommandRunner {
             stderrData: stderrData
         )
 
-        let displayCommand = "sudo " + ([executable] + arguments).joined(separator: " ")
+        let displayCommand = "sudo sh -c \"\(command)\""
         appendLog(CommandLogEntry(
             command: displayCommand,
             exitCode: output.exitCode,
