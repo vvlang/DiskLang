@@ -355,11 +355,15 @@ public final class AppUpdateService: Sendable {
         DMG_PATH="$5"
         MOUNT_ROOT="$6"
 
-        # Wait up to 15s for current DiskLang process to exit cleanly
-        for _ in $(seq 1 75); do
+        # Wait up to 5s for current DiskLang process to exit cleanly, then ensure termination
+        for _ in $(seq 1 25); do
           kill -0 "$OLD_PID" 2>/dev/null || break
           sleep 0.2
         done
+        if kill -0 "$OLD_PID" 2>/dev/null; then
+          kill -TERM "$OLD_PID" 2>/dev/null || true
+          sleep 0.5
+        fi
 
         PARENT_DIR="$(dirname "$DST_APP")"
         if [ -w "$PARENT_DIR" ] && { [ ! -e "$DST_APP" ] || [ -w "$DST_APP" ]; }; then
@@ -388,7 +392,7 @@ public final class AppUpdateService: Sendable {
         rmdir "$MOUNT_ROOT" 2>/dev/null || true
         rm -f "$DMG_PATH"
         rm -f "$0"
-        open -n "$DST_APP"
+        open "$DST_APP"
         """
 
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)

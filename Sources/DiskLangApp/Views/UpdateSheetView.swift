@@ -106,9 +106,10 @@ public final class UpdateController {
                     targetAppURL: targetApp
                 )
 
-                // Terminate current instance so the detached updater replaces the bundle and relaunches the new version
-                try? await Task.sleep(for: .milliseconds(250))
-                NSApplication.shared.terminate(nil)
+                // Dismiss modal sheet and exit immediately so macOS never blocks termination
+                self.isSheetPresented = false
+                try? await Task.sleep(for: .milliseconds(150))
+                Foundation.exit(0)
             } catch is CancellationError {
                 self.isDownloading = false
                 self.isInstalling = false
