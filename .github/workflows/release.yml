@@ -16,8 +16,8 @@ permissions:
 
 jobs:
   build-dmg:
-    name: Test, Build & Publish DiskLang DMG
-    runs-on: macos-latest
+    name: Test, Build & Publish DiskLang DMG (Universal)
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,9 +38,10 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Build DiskLang.app and DMG
+      - name: Build DiskLang.app and Universal DMG
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          UNIVERSAL: "1"
           CREATE_DMG: "1"
         run: |
           chmod +x scripts/build_app.sh
