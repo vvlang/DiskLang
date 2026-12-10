@@ -2,17 +2,23 @@ name: Release macOS DMG
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.1.0)"
+        description: "Release version (leave empty for auto v0.2.<run_number>)"
         required: false
-        default: "0.2.0"
+        default: ""
 
 permissions:
   contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-dmg:
@@ -31,12 +37,16 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
+          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
+            VERSION="${{ github.event.inputs.version }}"
+            TAG="v${VERSION}"
           else
-            VERSION="${{ github.event.inputs.version || '0.1.0' }}"
+            VERSION="0.2.${GITHUB_RUN_NUMBER}"
             TAG="v${VERSION}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${TAG}"
 
       - name: Build DiskLang.app and Universal DMG
         env:
@@ -57,22 +67,23 @@ jobs:
       - name: Upload DMG Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DiskLang-macOS-DMG
+          name: DiskLang-${{ steps.meta.outputs.version }}-macOS-DMG
           path: |
             dist/*.dmg
             dist/SHA256SUMS.txt
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: "DiskLang ${{ steps.meta.outputs.tag }} (macOS)"
+          name: "DiskLang ${{ steps.meta.outputs.tag }} (macOS Universal)"
           generate_release_notes: true
+          make_latest: true
           body: |
             ## DiskLang ${{ steps.meta.outputs.tag }}
 
             macOS 原生硬盘分区管理、数据恢复、坏道诊断与磁盘性能基准测试工具（开发者：**AIYeon**）。
+            本版本为 **Apple Silicon (M 系列) + Intel 双架构通用版**。
 
             ### 安装说明
             1. 下载下方 `.dmg` 镜像并双击打开
