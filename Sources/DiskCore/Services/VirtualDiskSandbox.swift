@@ -57,7 +57,7 @@ public actor VirtualDiskSandbox {
             arguments: ["attach", "-plist", imageURL.path]
         )
 
-        let devId = try parseAttachedWholeDiskIdentifier(plistData: attachOut.stdoutData)
+        let devId = try Self.parseAttachedWholeDiskIdentifier(plistData: attachOut.stdoutData)
         attachedImages[devId] = imageURL.path
         return CreatedVirtualDisk(deviceIdentifier: devId, imagePath: imageURL.path)
     }
@@ -72,7 +72,7 @@ public actor VirtualDiskSandbox {
         args.append(path)
 
         let attachOut = try await runner.run(executable: "/usr/bin/hdiutil", arguments: args)
-        let devId = try parseAttachedWholeDiskIdentifier(plistData: attachOut.stdoutData)
+        let devId = try Self.parseAttachedWholeDiskIdentifier(plistData: attachOut.stdoutData)
         attachedImages[devId] = path
         return CreatedVirtualDisk(deviceIdentifier: devId, imagePath: path)
     }
@@ -88,7 +88,8 @@ public actor VirtualDiskSandbox {
         }
     }
 
-    private func parseAttachedWholeDiskIdentifier(plistData: Data) throws -> String {
+    /// Parses the whole-disk BSD identifier (e.g. `"disk6"`) from `hdiutil attach -plist` output.
+    public static func parseAttachedWholeDiskIdentifier(plistData: Data) throws -> String {
         guard let root = try PropertyListSerialization.propertyList(
             from: plistData,
             options: [],
@@ -98,19 +99,31 @@ public actor VirtualDiskSandbox {
             throw DiskCoreError.parseFailed("无法解析 hdiutil attach 输出")
         }
 
-        // First entity without a slice suffix (e.g. /dev/disk6)
+        // First entity matching a whole disk (e.g. "/dev/disk6", without a slice suffix like "s1")
         for entity in entities {
             if let devEntry = entity["dev-entry"] as? String {
                 let name = devEntry.replacingOccurrences(of: "/dev/", with: "")
-                if !name.contains("s") {
+                if isWholeDiskName(name) {
                     return name
                 }
             }
         }
         if let first = entities.first?["dev-entry"] as? String {
             let name = first.replacingOccurrences(of: "/dev/", with: "")
-            return name.components(separatedBy: "s").first ?? name
+            return stripPartitionSlice(name)
         }
         throw DiskCoreError.parseFailed("未找到挂载的虚拟磁盘设备号")
+    }
+
+    private static func isWholeDiskName(_ name: String) -> Bool {
+        guard name.hasPrefix("disk") else { return false }
+        let rest = name.dropFirst(4)
+        return !rest.isEmpty && rest.allSatisfy(\.isNumber)
+    }
+
+    private static func stripPartitionSlice(_ name: String) -> String {
+        guard name.hasPrefix("disk") else { return name }
+        let digits = name.dropFirst(4).prefix(while: \.isNumber)
+        return digits.isEmpty ? name : "disk\(digits)"
     }
 }

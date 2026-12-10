@@ -83,10 +83,11 @@ public final class UpdateController {
 
         let svc = service
         let targetApp = targetInstallAppURL
+        let shaURL = release.sha256URL
 
         downloadTask = Task {
             do {
-                let savedURL = try await svc.downloadDMG(from: url, fileName: fileName) { frac, recv, total in
+                let savedURL = try await svc.downloadDMG(from: url, fileName: fileName, sha256URL: shaURL) { frac, recv, total in
                     Task { @MainActor in
                         self.downloadProgress = frac
                         self.downloadedBytes = recv

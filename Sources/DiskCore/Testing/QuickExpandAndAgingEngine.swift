@@ -167,11 +167,15 @@ public struct QuickExpandTester: Sendable {
         }
 
         let avgRead = Double(writtenBlocks) / Self.seconds(from: readStart.duration(to: clock.now))
+        let wasCancelled = Task.isCancelled
         let isFake = wrapped > 0 || bad >= 3
-        let passed = (wrapped == 0 && bad == 0 && writtenBlocks == totalBlocks)
+        let passed = (!wasCancelled && wrapped == 0 && bad == 0 && writtenBlocks == totalBlocks)
         let title: String
         let detail: String
-        if passed {
+        if wasCancelled {
+            title = "⏹ 已取消扩容校验"
+            detail = String(format: "任务在完成前被取消（已写入 %d / %d MB，正常 %d / 坏块 %d / 回绕 %d）。", writtenBlocks, totalBlocks, good + slow, bad, wrapped)
+        } else if passed {
             title = "✅ 校验通过：未发现扩容或坏块"
             detail = String(format: "共写入并校验 %d MB，全部通过（平均写 %.1f MB/s，读 %.1f MB/s）。", writtenBlocks, avgWrite, avgRead)
         } else if isFake {
@@ -240,28 +244,38 @@ public struct DiskAgingTester: Sendable {
             let roundID = runID ^ UInt64(round)
 
             let tw = clock.now
+            var writtenThisRound = 0
             do {
                 let wf = try DirectIOFile(path: fileURL.path, create: true, readWrite: true)
                 for idx in 0..<mb {
+                    if Task.isCancelled { break }
                     TestPatternEngine.fillBuffer(&wBuf, runID: roundID, baseOffset: UInt64(idx) * UInt64(ioSize))
                     try wf.writeAll(wBuf)
+                    writtenThisRound += 1
                 }
                 wf.flushToMedia()
             }
-            let wMBps = Double(mb) / max(1e-6, Double(tw.duration(to: clock.now).components.seconds) + Double(tw.duration(to: clock.now).components.attoseconds) / 1e18)
+            if Task.isCancelled { break }
+            let wDur = tw.duration(to: clock.now)
+            let wMBps = Double(writtenThisRound) / max(1e-6, Double(wDur.components.seconds) + Double(wDur.components.attoseconds) / 1e18)
 
             let tr = clock.now
             var errors = 0
+            var readThisRound = 0
             do {
                 let rf = try DirectIOFile(path: fileURL.path, create: false, readWrite: false)
-                for idx in 0..<mb {
+                for idx in 0..<writtenThisRound {
+                    if Task.isCancelled { break }
                     try rf.readExact(into: &rBuf)
+                    readThisRound += 1
                     if TestPatternEngine.verifyBuffer(rBuf, runID: roundID, baseOffset: UInt64(idx) * UInt64(ioSize)) != .ok {
                         errors += 1
                     }
                 }
             }
-            let rMBps = Double(mb) / max(1e-6, Double(tr.duration(to: clock.now).components.seconds) + Double(tr.duration(to: clock.now).components.attoseconds) / 1e18)
+            if Task.isCancelled { break }
+            let rDur = tr.duration(to: clock.now)
+            let rMBps = Double(readThisRound) / max(1e-6, Double(rDur.components.seconds) + Double(rDur.components.attoseconds) / 1e18)
 
             let res = AgingRoundResult(id: round, writeMBps: wMBps, readMBps: rMBps, errorCount: errors)
             results.append(res)

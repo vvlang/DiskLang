@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Semantic version parser & comparator (e.g. "v0.2.6" vs "0.2.0").
 public struct SemVer: Comparable, Equatable, Sendable {
@@ -39,6 +40,31 @@ public struct ReleaseUpdateInfo: Sendable {
     public let dmgDownloadURL: URL?
     public let dmgFileName: String?
     public let dmgSizeBytes: UInt64?
+    public let sha256URL: URL?
+
+    public init(
+        tagName: String,
+        version: String,
+        title: String,
+        releaseNotes: String,
+        htmlURL: URL,
+        publishedAt: String?,
+        dmgDownloadURL: URL?,
+        dmgFileName: String?,
+        dmgSizeBytes: UInt64?,
+        sha256URL: URL? = nil
+    ) {
+        self.tagName = tagName
+        self.version = version
+        self.title = title
+        self.releaseNotes = releaseNotes
+        self.htmlURL = htmlURL
+        self.publishedAt = publishedAt
+        self.dmgDownloadURL = dmgDownloadURL
+        self.dmgFileName = dmgFileName
+        self.dmgSizeBytes = dmgSizeBytes
+        self.sha256URL = sha256URL
+    }
 }
 
 public enum UpdateCheckResult: Sendable {
@@ -59,7 +85,7 @@ public final class AppUpdateService: Sendable {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
             return v
         }
-        return "0.2.0"
+        return "0.2.15"
     }
 
     /// Queries GitHub Releases `/releases/latest` API, automatically falling back to the
@@ -151,7 +177,8 @@ public final class AppUpdateService: Sendable {
             publishedAt: nil,
             dmgDownloadURL: dmgURL,
             dmgFileName: dmgName,
-            dmgSizeBytes: dmgSize
+            dmgSizeBytes: dmgSize,
+            sha256URL: URL(string: "https://github.com/\(repo)/releases/download/\(tagName)/SHA256SUMS.txt")
         )
     }
 
@@ -194,6 +221,7 @@ public final class AppUpdateService: Sendable {
         var dmgURL: URL?
         var dmgName: String?
         var dmgSize: UInt64?
+        var sha256URL: URL?
 
         if let assets = root["assets"] as? [[String: Any]] {
             // Prefer universal .dmg, fallback to any .dmg
@@ -215,6 +243,11 @@ public final class AppUpdateService: Sendable {
                     dmgSize = sz
                 }
             }
+
+            if let sumAsset = assets.first(where: { ($0["name"] as? String)?.uppercased() == "SHA256SUMS.TXT" }),
+               let urlStr = sumAsset["browser_download_url"] as? String {
+                sha256URL = URL(string: urlStr)
+            }
         }
 
         return ReleaseUpdateInfo(
@@ -226,68 +259,201 @@ public final class AppUpdateService: Sendable {
             publishedAt: publishedAt,
             dmgDownloadURL: dmgURL,
             dmgFileName: dmgName,
-            dmgSizeBytes: dmgSize
+            dmgSizeBytes: dmgSize,
+            sha256URL: sha256URL
         )
     }
 
-    /// Streams the `.dmg` installer into `/tmp/DiskLang-Update` (avoids ~/Downloads TCC prompts) with live byte progress.
+    /// Sanitizes a remote filename to prevent path traversal (strips directory components without resolving against CWD).
+    public static func sanitizeFileName(_ fileName: String) throws -> String {
+        let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base = (trimmed as NSString).lastPathComponent
+        guard !base.isEmpty, base != ".", base != "..", !base.contains("/"), !base.contains("\0") else {
+            throw DiskCoreError.invalidInput("无效的更新包文件名: \(fileName)")
+        }
+        return base
+    }
+
+    /// Parses a `SHA256SUMS.txt` file (standard `shasum -a 256` format) and returns the expected lowercase hex digest for `fileName`.
+    public static func parseExpectedSHA256(from text: String, fileName: String) -> String? {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            let parts = line.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            guard parts.count == 2 else { continue }
+            let hash = String(parts[0]).lowercased()
+            let candidateName = String(parts[1]).trimmingCharacters(in: CharacterSet(charactersIn: " *"))
+            if candidateName == fileName || URL(fileURLWithPath: candidateName).lastPathComponent == fileName {
+                if hash.count == 64 && hash.allSatisfy(\.isHexDigit) {
+                    return hash
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Streams a file in 256 KB chunks and returns its lowercase SHA-256 hex digest.
+    public static func sha256Hex(ofFileAt url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 256 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private final class DMGDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        let destination: URL
+        let onProgress: @Sendable (Double, Int64, Int64) -> Void
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<URL, Error>?
+        private var completed = false
+
+        init(
+            destination: URL,
+            onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void,
+            continuation: CheckedContinuation<URL, Error>
+        ) {
+            self.destination = destination
+            self.onProgress = onProgress
+            self.continuation = continuation
+        }
+
+        private func finish(with result: Result<URL, Error>) {
+            lock.lock()
+            guard !completed, let cont = continuation else {
+                lock.unlock()
+                return
+            }
+            completed = true
+            continuation = nil
+            lock.unlock()
+            cont.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            let fraction = totalBytesExpectedToWrite > 0
+                ? min(1.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+                : 0
+            onProgress(fraction, totalBytesWritten, totalBytesExpectedToWrite)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didFinishDownloadingTo location: URL
+        ) {
+            if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                finish(with: .failure(DiskCoreError.invalidInput("下载安装包失败 (HTTP \(http.statusCode))")))
+                return
+            }
+            do {
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.moveItem(at: location, to: destination)
+                let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? Int64) ?? 0
+                onProgress(1.0, size, size)
+                finish(with: .success(destination))
+            } catch {
+                finish(with: .failure(error))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            guard let error else { return }
+            if (error as NSError).code == NSURLErrorCancelled {
+                finish(with: .failure(CancellationError()))
+            } else {
+                finish(with: .failure(error))
+            }
+        }
+    }
+
+    /// Downloads the `.dmg` installer into the user's private temporary directory (mode 0700, never world-writable `/tmp`)
+    /// using native `URLSessionDownloadTask` for high throughput, and verifies SHA-256 against `sha256URL` when available.
     public func downloadDMG(
         from url: URL,
         fileName: String,
+        sha256URL: URL? = nil,
         onProgress: @escaping @Sendable (Double, Int64, Int64) -> Void
     ) async throws -> URL {
-        let updateDir = URL(fileURLWithPath: "/tmp/DiskLang-Update", isDirectory: true)
-        try FileManager.default.createDirectory(at: updateDir, withIntermediateDirectories: true)
-        let destination = updateDir.appendingPathComponent(fileName)
+        let safeFileName = try Self.sanitizeFileName(fileName)
+        let updateDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DiskLang-Update", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: updateDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let destination = updateDir.appendingPathComponent(safeFileName)
 
         var request = URLRequest(url: url)
         request.setValue("DiskLang-Updater", forHTTPHeaderField: "User-Agent")
 
-        let (asyncBytes, response) = try await URLSession.shared.bytes(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw DiskCoreError.invalidInput("下载安装包失败 (HTTP \(http.statusCode))")
-        }
-
-        let expectedLength = response.expectedContentLength
-        let tmpDest = destination.appendingPathExtension("download")
-        FileManager.default.createFile(atPath: tmpDest.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: tmpDest)
-        defer { try? handle.close() }
-
-        var buffer = Data()
-        buffer.reserveCapacity(64 * 1024)
-        var received: Int64 = 0
-
-        for try await byte in asyncBytes {
-            if Task.isCancelled {
-                try? FileManager.default.removeItem(at: tmpDest)
-                throw CancellationError()
+        final class SessionHolder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var session: URLSession?
+            private var task: URLSessionDownloadTask?
+            func set(session: URLSession, task: URLSessionDownloadTask) {
+                lock.lock(); self.session = session; self.task = task; lock.unlock()
             }
-            buffer.append(byte)
-            received += 1
-            if buffer.count >= 64 * 1024 {
-                try handle.write(contentsOf: buffer)
-                buffer.removeAll(keepingCapacity: true)
-                let fraction = expectedLength > 0 ? min(1.0, Double(received) / Double(expectedLength)) : 0
-                onProgress(fraction, received, expectedLength)
+            func cancel() {
+                lock.lock(); let t = task; let s = session; lock.unlock()
+                t?.cancel()
+                s?.invalidateAndCancel()
+            }
+            func finish() {
+                lock.lock(); let s = session; session = nil; task = nil; lock.unlock()
+                s?.finishTasksAndInvalidate()
             }
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-        }
-        try handle.close()
+        let holder = SessionHolder()
 
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
+        let downloadedURL: URL = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let delegate = DMGDownloadDelegate(
+                    destination: destination,
+                    onProgress: onProgress,
+                    continuation: continuation
+                )
+                let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+                let task = session.downloadTask(with: request)
+                holder.set(session: session, task: task)
+                task.resume()
+            }
+        } onCancel: {
+            holder.cancel()
         }
-        try FileManager.default.moveItem(at: tmpDest, to: destination)
-        onProgress(1.0, received, expectedLength > 0 ? expectedLength : received)
-        return destination
+        holder.finish()
+
+        // Verify SHA-256 checksum when SHA256SUMS.txt is published with the release
+        if let sha256URL,
+           let (sumData, sumResp) = try? await URLSession.shared.data(from: sha256URL),
+           let http = sumResp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+           let sumText = String(data: sumData, encoding: .utf8),
+           let expectedHash = Self.parseExpectedSHA256(from: sumText, fileName: safeFileName) {
+            let actualHash = try Self.sha256Hex(ofFileAt: downloadedURL)
+            if actualHash != expectedHash {
+                try? FileManager.default.removeItem(at: downloadedURL)
+                throw DiskCoreError.invalidInput("安装包 SHA-256 校验失败，文件可能已损坏或被篡改，已中止安装。")
+            }
+        }
+
+        return downloadedURL
     }
 
     /// Silently mounts a downloaded `.dmg`, locates `DiskLang.app` inside it, spawns a detached
-    /// shell updater that waits for `currentPID` to exit, atomically replaces `targetAppURL`
-    /// (with rollback + automatic admin elevation if needed), cleans up the DMG, and relaunches DiskLang!
+    /// shell updater in the user's private temporary directory that waits for `currentPID` to exit,
+    /// atomically replaces `targetAppURL` (with rollback + safe admin elevation if needed), cleans up, and relaunches DiskLang!
     public func prepareInstallAndRelaunch(
         dmgURL: URL,
         targetAppURL: URL,
@@ -300,10 +466,17 @@ public final class AppUpdateService: Sendable {
             timeoutSeconds: 5
         )
 
-        // 1. Silently attach the DMG with `-noverify` and `-mountrandom` (never blocks on stdin or Gatekeeper scan)
-        let mountRoot = URL(fileURLWithPath: "/tmp/disklang-mnt-\(currentPID)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: mountRoot, withIntermediateDirectories: true)
+        // Use per-user private temporary directory (mode 0700) instead of world-writable /tmp
+        let privateTemp = FileManager.default.temporaryDirectory
+        let runUUID = UUID().uuidString
+        let mountRoot = privateTemp.appendingPathComponent("disklang-mnt-\(currentPID)-\(runUUID)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: mountRoot,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
 
+        // 1. Silently attach the DMG with `-noverify` and `-mountrandom`
         let attachOut = try await Self.runNonBlocking(
             executable: "/usr/bin/hdiutil",
             arguments: [
@@ -343,8 +516,19 @@ public final class AppUpdateService: Sendable {
             throw DiskCoreError.parseFailed("更新镜像中未找到 DiskLang.app")
         }
 
-        // 2. Write detached self-updater script into /tmp
-        let scriptURL = URL(fileURLWithPath: "/tmp/disklang_apply_update_\(currentPID).sh")
+        // Pre-build a safely escaped privileged shell command using CommandRunner.shellEscape + appleScriptEscape
+        let escSrc = CommandRunner.shellEscape(sourceAppURL.path)
+        let escDst = CommandRunner.shellEscape(targetAppURL.path)
+        let escOld = CommandRunner.shellEscape(targetAppURL.path + ".old")
+        let escBin = CommandRunner.shellEscape(targetAppURL.path + "/Contents/MacOS/DiskLang")
+        let privilegedChain = "rm -rf \(escOld) && ([ -e \(escDst) ] && mv \(escDst) \(escOld) || true) && ditto \(escSrc) \(escDst) && xattr -cr \(escDst) && chmod 755 \(escBin) && rm -rf \(escOld)"
+        let appleScriptFile = privateTemp.appendingPathComponent("disklang_elevate_\(currentPID)_\(runUUID).scpt")
+        let appleScriptContent = "do shell script \"\(CommandRunner.appleScriptEscape(privilegedChain))\" with administrator privileges\n"
+        try appleScriptContent.write(to: appleScriptFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: appleScriptFile.path)
+
+        // 2. Write detached self-updater script into private temp dir (mode 0700)
+        let scriptURL = privateTemp.appendingPathComponent("disklang_apply_update_\(currentPID)_\(runUUID).sh")
         let script = """
         #!/usr/bin/env bash
         set -euo pipefail
@@ -354,6 +538,7 @@ public final class AppUpdateService: Sendable {
         MOUNT_POINT="$4"
         DMG_PATH="$5"
         MOUNT_ROOT="$6"
+        ELEVATE_SCPT="$7"
 
         # Wait up to 5s for current DiskLang process to exit cleanly, then ensure termination
         for _ in $(seq 1 25); do
@@ -380,28 +565,35 @@ public final class AppUpdateService: Sendable {
               mv "${DST_APP}.old" "$DST_APP"
             fi
             hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
+            rm -f "$ELEVATE_SCPT" "$0"
             exit 1
           fi
         else
-          ESC_SRC="${SRC_APP//\\'/\\\\\\'}"
-          ESC_DST="${DST_APP//\\'/\\\\\\'}"
-          osascript -e "do shell script \\"rm -rf '${ESC_DST}.old' && ([ -e '${ESC_DST}' ] && mv '${ESC_DST}' '${ESC_DST}.old' || true) && ditto '${ESC_SRC}' '${ESC_DST}' && xattr -cr '${ESC_DST}' && chmod 755 '${ESC_DST}/Contents/MacOS/DiskLang' && rm -rf '${ESC_DST}.old'\\" with administrator privileges"
+          /usr/bin/osascript "$ELEVATE_SCPT"
         fi
 
         hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
         rmdir "$MOUNT_ROOT" 2>/dev/null || true
-        rm -f "$DMG_PATH"
-        rm -f "$0"
+        rm -f "$DMG_PATH" "$ELEVATE_SCPT" "$0"
         open "$DST_APP"
         """
 
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
 
         // 3. Launch detached updater process (survives app termination)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-        proc.arguments = [scriptURL.path, "\(currentPID)", sourceAppURL.path, targetAppURL.path, mountPoint, dmgURL.path, mountRoot.path]
+        proc.arguments = [
+            scriptURL.path,
+            "\(currentPID)",
+            sourceAppURL.path,
+            targetAppURL.path,
+            mountPoint,
+            dmgURL.path,
+            mountRoot.path,
+            appleScriptFile.path
+        ]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice

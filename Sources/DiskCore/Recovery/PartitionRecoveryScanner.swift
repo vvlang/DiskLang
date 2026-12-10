@@ -27,8 +27,8 @@ public struct PartitionRecoveryScanner: Sendable {
         }
         defer { close(fd) }
 
-        let fileEnd = lseek(fd, 0, SEEK_END)
-        let totalToScan: UInt64 = fileEnd > 0 ? min(UInt64(fileEnd), maxScanBytes) : maxScanBytes
+        let detectedSize = FileRawBlockReader.queryFileOrDeviceSize(fd: fd)
+        let totalToScan: UInt64 = detectedSize > 0 ? min(detectedSize, maxScanBytes) : maxScanBytes
         guard totalToScan > 0 else { return [] }
         lseek(fd, 0, SEEK_SET)
 
@@ -103,12 +103,18 @@ public struct PartitionRecoveryScanner: Sendable {
                     }
                 }
 
-                // 4. HFS+ Volume Header ("H+" or "HX" at offset 0 of sector, typically +1024 from partition start)
-                if (buffer[rel] == 0x48 && (buffer[rel + 1] == 0x2B || buffer[rel + 1] == 0x58))
-                    && buffer[rel + 2] == 0x00 && (buffer[rel + 3] == 0x04 || buffer[rel + 3] == 0x05) {
+                // 4. HFS+ Volume Header ("H+" or "HX" at +1024 bytes from partition start)
+                let hfsRel = (step >= 4096) ? (rel + 1024) : rel
+                if hfsRel + 4 <= bytesRead,
+                   (buffer[hfsRel] == 0x48 && (buffer[hfsRel + 1] == 0x2B || buffer[hfsRel + 1] == 0x58))
+                    && buffer[hfsRel + 2] == 0x00 && (buffer[hfsRel + 3] == 0x04 || buffer[hfsRel + 3] == 0x05) {
+                    let partByteOffset = (step >= 4096)
+                        ? absOffset
+                        : (absOffset >= 1024 ? absOffset - 1024 : absOffset)
+                    let partLBA = partByteOffset / UInt64(step)
                     hits.append(RecoveredPartitionCandidate(
-                        lba: lba >= 2 ? lba - 2 : lba,
-                        byteOffset: absOffset >= 1024 ? absOffset - 1024 : absOffset,
+                        lba: partLBA,
+                        byteOffset: partByteOffset,
                         detectedType: "HFS+ 分区",
                         detail: "发现 HFS+ 卷头特征 (位于 LBA \(lba))"
                     ))

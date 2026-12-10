@@ -146,10 +146,22 @@ public final class DiskManagerService: Sendable {
         noEFI: Bool = false
     ) -> [String] {
         if scheme == .superfloppy {
-            if format == .fat32 {
-                return ["/sbin/newfs_msdos", "-F", "32", "-v", name, disk.rawDeviceNode]
-            }
-            return ["/sbin/newfs_exfat", "-R", "-v", name, disk.rawDeviceNode]
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let dev = CommandRunner.shellEscape(disk.deviceNode)
+            let rdev = CommandRunner.shellEscape(disk.rawDeviceNode)
+            let vol = CommandRunner.shellEscape(trimmed.isEmpty ? "Untitled" : trimmed)
+            let formatCmd = (format == .fat32)
+                ? "/sbin/newfs_msdos -F 32 -v \(vol) \(rdev)"
+                : "/sbin/newfs_exfat -R -v \(vol) \(rdev)"
+            return [
+                "/usr/sbin/diskutil unmountDisk force \(dev)",
+                "&&",
+                "/bin/dd if=/dev/zero of=\(rdev) bs=1m count=1",
+                "&&",
+                formatCmd,
+                "&&",
+                "(/usr/sbin/diskutil mount \(dev) || true)"
+            ]
         }
         let schemeToken = (scheme == .mbr) ? "MBRFormat" : "GPTFormat"
         if noEFI && scheme == .gpt {

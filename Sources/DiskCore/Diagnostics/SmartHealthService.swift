@@ -117,6 +117,7 @@ public final class SmartHealthService: Sendable {
         var totalWritten: UInt64?
         var totalRead: UInt64?
         var mediaErrors: Int?
+        var criticalWarning: UInt8 = 0
         var healthScore: Int?
         var trimSupported: Bool? = disk.trimSupported
         var source = "macOS diskutil"
@@ -151,6 +152,7 @@ public final class SmartHealthService: Sendable {
                     totalWritten = nvme.totalBytesWritten
                     totalRead = nvme.totalBytesRead
                     mediaErrors = Int(min(nvme.mediaErrors, UInt64(Int.max)))
+                    criticalWarning = nvme.criticalWarning
                     healthScore = nvme.remainingLifePct
 
                     attributes.append(contentsOf: Self.buildNVMeAttributeRows(nvme))
@@ -258,6 +260,7 @@ public final class SmartHealthService: Sendable {
 
         let healthy = (smartStatus.localizedCaseInsensitiveContains("Verified")
             || smartStatus.localizedCaseInsensitiveContains("Not Supported"))
+            && criticalWarning == 0
             && (mediaErrors ?? 0) == 0
             && (pctUsed ?? 0) < 95
 
@@ -290,8 +293,9 @@ public final class SmartHealthService: Sendable {
 
     public static func parseNVMeSMARTLog(_ rawLog: Data) -> NVMeSMARTDecoded? {
         guard rawLog.count >= 224 else { return nil }
+        let start = rawLog.startIndex
 
-        let critWarn = rawLog[0]
+        let critWarn = rawLog[start]
         var warnFlags: [String] = []
         if (critWarn & 0x01) != 0 { warnFlags.append("备用空间低于阈值") }
         if (critWarn & 0x02) != 0 { warnFlags.append("温度超出安全阈值") }
@@ -303,9 +307,9 @@ public final class SmartHealthService: Sendable {
         let tempK = Int(readUInt16LE(rawLog, offset: 1))
         let tempC = tempK > 100 ? (tempK - 273) : tempK
 
-        let availSpare = Int(rawLog[3])
-        let availSpareThresh = Int(rawLog[4])
-        let pctUsed = Int(rawLog[5])
+        let availSpare = Int(rawLog[start + 3])
+        let availSpareThresh = Int(rawLog[start + 4])
+        let pctUsed = Int(rawLog[start + 5])
 
         let dataRead = readUInt64LE(rawLog, offset: 32)
         let dataWritten = readUInt64LE(rawLog, offset: 48)
@@ -564,14 +568,16 @@ public final class SmartHealthService: Sendable {
     }
 
     private static func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
-        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        let i = data.startIndex + offset
+        return UInt16(data[i]) | (UInt16(data[i + 1]) << 8)
     }
 
     private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
-        UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
+        let i = data.startIndex + offset
+        return UInt32(data[i])
+            | (UInt32(data[i + 1]) << 8)
+            | (UInt32(data[i + 2]) << 16)
+            | (UInt32(data[i + 3]) << 24)
     }
 
     private static func readUInt64LE(_ data: Data, offset: Int) -> UInt64 {

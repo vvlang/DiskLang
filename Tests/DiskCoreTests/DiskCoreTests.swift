@@ -421,8 +421,10 @@ struct DiskCoreTests {
 
         // Verify standalone Superfloppy & GPT -noEFI command previews
         let service = DiskManagerService()
-        let sfCmd = service.previewEraseDisk(disk: disks[0], scheme: .superfloppy, format: .exFAT, name: "MYUSB")
-        #expect(sfCmd == ["/sbin/newfs_exfat", "-R", "-v", "MYUSB", "/dev/rdisk5"])
+        let sfCmd = service.previewEraseDisk(disk: disks[0], scheme: .superfloppy, format: .exFAT, name: "MYUSB").joined(separator: " ")
+        #expect(sfCmd.contains("/usr/sbin/diskutil unmountDisk force /dev/disk5"))
+        #expect(sfCmd.contains("/bin/dd if=/dev/zero of=/dev/rdisk5 bs=1m count=1"))
+        #expect(sfCmd.contains("/sbin/newfs_exfat -R -v MYUSB /dev/rdisk5"))
         let noEfiCmd = service.previewEraseDisk(disk: disks[0], scheme: .gpt, format: .exFAT, name: "MYUSB", noEFI: true)
         #expect(noEfiCmd == ["/usr/sbin/diskutil", "eraseDisk", "-noEFI", "ExFAT", "MYUSB", "GPTFormat", "disk5"])
     }
@@ -459,5 +461,104 @@ struct DiskCoreTests {
         #expect(AppUpdateService.extractTagFromReleaseURL(redirectURL) == "v0.2.6")
         let sampleHTML = #"<a href="/vvlang/DiskLang/releases/download/v0.2.6/DiskLang-0.2.6-macOS-universal.dmg">DMG</a>"#
         #expect(AppUpdateService.extractDMGPathFromExpandedAssetsHTML(sampleHTML) == "/vvlang/DiskLang/releases/download/v0.2.6/DiskLang-0.2.6-macOS-universal.dmg")
+    }
+
+    @Test("VirtualDiskSandbox parses whole-disk identifier from hdiutil attach plist")
+    func virtualDiskIdentifierParser() throws {
+        let xml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0">
+        <dict>
+            <key>system-entities</key>
+            <array>
+                <dict><key>dev-entry</key><string>/dev/disk12s1</string></dict>
+                <dict><key>dev-entry</key><string>/dev/disk12</string></dict>
+            </array>
+        </dict>
+        </plist>
+        """
+        let dev = try VirtualDiskSandbox.parseAttachedWholeDiskIdentifier(plistData: Data(xml.utf8))
+        #expect(dev == "disk12")
+
+        let sliceOnlyXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0">
+        <dict>
+            <key>system-entities</key>
+            <array>
+                <dict><key>dev-entry</key><string>/dev/disk9s2</string></dict>
+            </array>
+        </dict>
+        </plist>
+        """
+        let fallbackDev = try VirtualDiskSandbox.parseAttachedWholeDiskIdentifier(plistData: Data(sliceOnlyXML.utf8))
+        #expect(fallbackDev == "disk9")
+    }
+
+    @Test("SectorParser and NVMe SMART parser handle non-zero Data slices safely")
+    func dataSliceParsers() throws {
+        var combined = Data(count: 1024)
+        combined[512 + 446 + 4] = 0xEE
+        combined[512 + 510] = 0x55
+        combined[512 + 511] = 0xAA
+        let mbrSlice = combined[512..<1024]
+        let mbr = try #require(SectorParser.parseMBR(mbrSlice))
+        #expect(mbr.isValidSignature == true)
+        #expect(mbr.isProtectiveGPT == true)
+
+        var paddedNVMe = Data(count: 600)
+        paddedNVMe[64] = 0x02 // critical warning bit 1
+        paddedNVMe[64 + 1] = UInt8(310 & 0xFF)
+        paddedNVMe[64 + 2] = UInt8(310 >> 8)
+        let nvmeSlice = paddedNVMe[64..<(64 + 512)]
+        let decoded = try #require(SmartHealthService.parseNVMeSMARTLog(nvmeSlice))
+        #expect(decoded.criticalWarning == 0x02)
+        #expect(decoded.compositeTempC == 37)
+    }
+
+    @Test("Cross-chunk sector search and file carving end-of-buffer safety")
+    func crossChunkSearchAndCarvingBounds() throws {
+        let imgURL = FileManager.default.temporaryDirectory.appendingPathComponent("crosschunk_\(UUID().uuidString).img")
+        defer { try? FileManager.default.removeItem(at: imgURL) }
+
+        // Place pattern straddling the 128-sector (65536-byte) chunk boundary
+        var image = Data(count: 128 * 1024)
+        let marker = Data("DISKLANG-BOUNDARY".utf8)
+        let boundaryOffset = 128 * 512 - 5
+        image.replaceSubrange(boundaryOffset..<(boundaryOffset + marker.count), with: marker)
+        try image.write(to: imgURL)
+
+        let reader = FileRawBlockReader()
+        let hits = try reader.searchPattern(path: imgURL.path, pattern: marker, startLBA: 0, maxSectors: 256, sectorSize: 512)
+        #expect(hits.count == 1)
+        #expect(hits[0].absoluteOffset == UInt64(boundaryOffset))
+
+        // Regression test: PNG header near buffer end where validCount - startRel < header.count + footer.count
+        let engine = FileCarvingEngine()
+        let shortBuf: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03]
+        let est = engine.estimateSize(buffer: shortBuf, validCount: shortBuf.count, startRel: 0, fileType: .png)
+        #expect(est == shortBuf.count)
+    }
+
+    @Test("AppUpdateService filename sanitization, SHA-256 verification, and AppleScript escaping")
+    func updaterSecurityAndEscaping() throws {
+        #expect(try AppUpdateService.sanitizeFileName("../../evil/DiskLang.dmg") == "DiskLang.dmg")
+        #expect(throws: DiskCoreError.self) {
+            _ = try AppUpdateService.sanitizeFileName("..")
+        }
+
+        let sums = """
+        e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  DiskLang-0.2.8-macOS-universal.dmg
+        """
+        let expected = AppUpdateService.parseExpectedSHA256(from: sums, fileName: "DiskLang-0.2.8-macOS-universal.dmg")
+        #expect(expected == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+
+        let emptyFile = FileManager.default.temporaryDirectory.appendingPathComponent("empty_\(UUID().uuidString).bin")
+        try Data().write(to: emptyFile)
+        defer { try? FileManager.default.removeItem(at: emptyFile) }
+        #expect(try AppUpdateService.sha256Hex(ofFileAt: emptyFile) == expected)
+
+        let escaped = CommandRunner.appleScriptEscape("echo \"hi\"\nwhoami")
+        #expect(escaped == "echo \\\"hi\\\"\\nwhoami")
     }
 }

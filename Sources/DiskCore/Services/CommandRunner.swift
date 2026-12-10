@@ -44,30 +44,13 @@ public actor CommandRunner {
     }
 
     /// Run an executable directly without elevation.
+    /// Executes off the cooperative thread pool and drains stdout/stderr concurrently to prevent pipe deadlocks.
     public func run(
         executable: String,
         arguments: [String],
         recordLog: Bool = true
-    ) throws -> CommandOutput {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        try process.run()
-        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        let output = CommandOutput(
-            exitCode: process.terminationStatus,
-            stdoutData: stdoutData,
-            stderrData: stderrData
-        )
+    ) async throws -> CommandOutput {
+        let output = try await Self.executeProcess(executable: executable, arguments: arguments)
 
         let displayCommand = ([executable] + arguments).joined(separator: " ")
         if recordLog {
@@ -92,33 +75,17 @@ public actor CommandRunner {
 
     /// Run a shell-escaped command with macOS administrator authorization dialog (AppleScript).
     /// In production builds, this can be replaced with an SMAppService XPC Privileged Helper.
-    public func runPrivileged(executable: String, arguments: [String]) throws -> CommandOutput {
+    public func runPrivileged(executable: String, arguments: [String]) async throws -> CommandOutput {
         let escapedArgs = ([executable] + arguments).map { Self.shellEscape($0) }.joined(separator: " ")
-        return try runPrivilegedShell(command: escapedArgs)
+        return try await runPrivilegedShell(command: escapedArgs)
     }
 
     /// Run a pre-escaped shell command chain atomically with macOS administrator privileges.
-    public func runPrivilegedShell(command: String) throws -> CommandOutput {
+    public func runPrivilegedShell(command: String) async throws -> CommandOutput {
         let appleScript = "do shell script \"\(Self.appleScriptEscape(command))\" with administrator privileges"
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", appleScript]
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        try process.run()
-        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        let output = CommandOutput(
-            exitCode: process.terminationStatus,
-            stdoutData: stdoutData,
-            stderrData: stderrData
+        let output = try await Self.executeProcess(
+            executable: "/usr/bin/osascript",
+            arguments: ["-e", appleScript]
         )
 
         let displayCommand = "sudo sh -c \"\(command)\""
@@ -140,6 +107,55 @@ public actor CommandRunner {
         return output
     }
 
+    private static func executeProcess(executable: String, arguments: [String]) async throws -> CommandOutput {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: executable)
+                process.arguments = arguments
+                process.standardInput = FileHandle.nullDevice
+
+                let stdoutPipe = Pipe()
+                let stderrPipe = Pipe()
+                process.standardOutput = stdoutPipe
+                process.standardError = stderrPipe
+
+                final class PipeBox: @unchecked Sendable {
+                    var stdout = Data()
+                    var stderr = Data()
+                }
+                let box = PipeBox()
+
+                do {
+                    try process.run()
+
+                    let readGroup = DispatchGroup()
+                    readGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        box.stdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        readGroup.leave()
+                    }
+                    readGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        box.stderr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        readGroup.leave()
+                    }
+
+                    process.waitUntilExit()
+                    readGroup.wait()
+
+                    continuation.resume(returning: CommandOutput(
+                        exitCode: process.terminationStatus,
+                        stdoutData: box.stdout,
+                        stderrData: box.stderr
+                    ))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     private func appendLog(_ entry: CommandLogEntry) {
         logs.insert(entry, at: 0)
         if logs.count > 200 {
@@ -156,9 +172,12 @@ public actor CommandRunner {
         return "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    private static func appleScriptEscape(_ script: String) -> String {
+    public static func appleScriptEscape(_ script: String) -> String {
         script
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\t", with: "\\t")
     }
 }

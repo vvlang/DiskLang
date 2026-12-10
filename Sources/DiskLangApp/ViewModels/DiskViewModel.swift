@@ -95,6 +95,11 @@ public final class DiskViewModel {
     public var parsedGPT: GPTHeaderInfo?
     public var parsedGPTEntries: [GPTPartitionEntry] = []
     public var searchHits: [SectorSearchHit] = []
+    private var sectorTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var recoveryRunID = UUID()
+    private var surfaceRunID = UUID()
+    private var diskTestRunID = UUID()
 
     // Data Recovery state
     public var selectedCarveTypes: Set<CarvableFileType> = [.jpeg, .png, .pdf, .zip]
@@ -167,6 +172,8 @@ public final class DiskViewModel {
 
     public func stopMonitoring() {
         monitor.stop()
+        sectorTask?.cancel()
+        searchTask?.cancel()
         recoveryTask?.cancel()
         surfaceTask?.cancel()
         diskTestTask?.cancel()
@@ -228,31 +235,65 @@ public final class DiskViewModel {
             return
         }
 
+        let lba = currentLBA
         let sectorSize = Int(disk.blockSize > 0 ? disk.blockSize : 512)
+        let reader = rawReader
 
-        do {
-            let data = try rawReader.readSector(path: targetPath, lba: currentLBA, sectorSize: sectorSize)
-            hexDumpText = SectorParser.formatHexDump(data, baseOffset: currentLBA * UInt64(sectorSize))
-            hexError = nil
+        sectorTask?.cancel()
+        sectorTask = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let data = try reader.readSector(path: targetPath, lba: lba, sectorSize: sectorSize)
+                let dump = SectorParser.formatHexDump(data, baseOffset: lba * UInt64(sectorSize))
 
-            if let s0 = try? rawReader.readSector(path: targetPath, lba: 0, sectorSize: 512) {
-                parsedMBR = SectorParser.parseMBR(s0)
+                let mbr: MBRHeaderInfo?
+                if let s0 = try? reader.readSector(path: targetPath, lba: 0, sectorSize: sectorSize) {
+                    mbr = SectorParser.parseMBR(s0)
+                } else {
+                    mbr = nil
+                }
+
+                let gpt: GPTHeaderInfo?
+                if let s1 = try? reader.readSector(path: targetPath, lba: 1, sectorSize: sectorSize) {
+                    gpt = SectorParser.parseGPTHeader(s1)
+                } else {
+                    gpt = nil
+                }
+
+                let entries: [GPTPartitionEntry]
+                let entryStartLBA = gpt?.partitionEntryStartLBA ?? 2
+                let entrySize = Int(gpt?.sizeOfPartitionEntry ?? 128)
+                let entryCount = Int(min(gpt?.numberOfPartitionEntries ?? 128, 256))
+                let rawEntriesLen = max(sectorSize, ((entryCount * max(entrySize, 128) + sectorSize - 1) / sectorSize) * sectorSize)
+                if let entriesData = try? reader.readBytes(
+                    path: targetPath,
+                    offset: entryStartLBA * UInt64(sectorSize),
+                    length: rawEntriesLen
+                ) {
+                    entries = SectorParser.parseGPTEntries(entriesData, entrySize: entrySize)
+                } else {
+                    entries = []
+                }
+
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.hexDumpText = dump
+                    self.hexError = nil
+                    self.parsedMBR = mbr
+                    self.parsedGPT = gpt
+                    self.parsedGPTEntries = entries
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.hexDumpText = ""
+                    self.parsedMBR = nil
+                    self.parsedGPT = nil
+                    self.parsedGPTEntries = []
+                    self.hexError = error.localizedDescription
+                }
             }
-            if let s1 = try? rawReader.readSector(path: targetPath, lba: 1, sectorSize: 512) {
-                parsedGPT = SectorParser.parseGPTHeader(s1)
-            }
-            if let entriesData = try? rawReader.readBytes(path: targetPath, offset: 1024, length: 32 * 512) {
-                parsedGPTEntries = SectorParser.parseGPTEntries(
-                    entriesData,
-                    entrySize: Int(parsedGPT?.sizeOfPartitionEntry ?? 128)
-                )
-            }
-        } catch {
-            hexDumpText = ""
-            parsedMBR = nil
-            parsedGPT = nil
-            parsedGPTEntries = []
-            hexError = error.localizedDescription
         }
     }
 
@@ -269,42 +310,64 @@ public final class DiskViewModel {
             return
         }
 
-        do {
-            let hits = try rawReader.searchPattern(
-                path: targetPath,
-                pattern: validPattern,
-                startLBA: 0,
-                maxSectors: 8192,
-                sectorSize: Int(disk.blockSize > 0 ? disk.blockSize : 512)
-            )
-            searchHits = hits
-            statusMessage = hits.isEmpty ? "在前 8192 个扇区中未找到匹配内容" : "找到 \(hits.count) 处匹配扇区"
-        } catch {
-            errorMessage = error.localizedDescription
+        let sectorSize = Int(disk.blockSize > 0 ? disk.blockSize : 512)
+        let reader = rawReader
+        searchTask?.cancel()
+        statusMessage = "正在搜索前 8192 个扇区…"
+        searchTask = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let hits = try reader.searchPattern(
+                    path: targetPath,
+                    pattern: validPattern,
+                    startLBA: 0,
+                    maxSectors: 8192,
+                    sectorSize: sectorSize
+                )
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.searchHits = hits
+                    self.statusMessage = hits.isEmpty ? "在前 8192 个扇区中未找到匹配内容" : "找到 \(hits.count) 处匹配扇区"
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    self?.errorMessage = error.localizedDescription
+                }
+            }
         }
     }
 
     public func backupPartitionTable() {
         guard let disk = selectedDisk, let targetPath = activeRawScanPath else { return }
-        do {
-            let backup = try rawReader.backupPartitionTable(
-                path: targetPath,
-                deviceName: disk.deviceIdentifier,
-                sectorSize: Int(disk.blockSize > 0 ? disk.blockSize : 512)
-            )
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = "\(disk.deviceIdentifier)_partition_table.ptbak.json"
-            panel.title = "备份分区表 (MBR + GPT)"
-            if panel.runModal() == .OK, let url = panel.url {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "\(disk.deviceIdentifier)_partition_table.ptbak.json"
+        panel.title = "备份分区表 (MBR + GPT)"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let sectorSize = Int(disk.blockSize > 0 ? disk.blockSize : 512)
+        let deviceId = disk.deviceIdentifier
+        let reader = rawReader
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let backup = try reader.backupPartitionTable(
+                    path: targetPath,
+                    deviceName: deviceId,
+                    sectorSize: sectorSize
+                )
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
                 encoder.dateEncodingStrategy = .iso8601
                 let json = try encoder.encode(backup)
                 try json.write(to: url, options: .atomic)
-                statusMessage = "已成功备份 \(disk.deviceIdentifier) 分区表（含 \(backup.gptEntries.count) 个 GPT 表项）到 \(url.lastPathComponent)"
+                await MainActor.run { [weak self] in
+                    self?.statusMessage = "已成功备份 \(deviceId) 分区表（含 \(backup.gptEntries.count) 个 GPT 表项）到 \(url.lastPathComponent)"
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.errorMessage = error.localizedDescription
+                }
             }
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -313,6 +376,8 @@ public final class DiskViewModel {
     public func startFileCarving() {
         guard let targetPath = activeRawScanPath, let disk = selectedDisk else { return }
         recoveryTask?.cancel()
+        let runID = UUID()
+        recoveryRunID = runID
         isScanningFiles = true
         fileScanProgress = 0
         carvedHits = []
@@ -322,7 +387,8 @@ public final class DiskViewModel {
         let sectorSize = Int(disk.blockSize > 0 ? disk.blockSize : 512)
         let engine = carvingEngine
 
-        recoveryTask = Task.detached(priority: .userInitiated) {
+        recoveryTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let vm = self
             do {
                 let hits = try engine.scan(
                     path: targetPath,
@@ -330,26 +396,29 @@ public final class DiskViewModel {
                     sectorSize: sectorSize
                 ) { progress, _ in
                     Task { @MainActor in
-                        self.fileScanProgress = progress
+                        guard let vm, vm.recoveryRunID == runID else { return }
+                        vm.fileScanProgress = progress
                     }
                 }
                 await MainActor.run {
-                    self.carvedHits = hits
-                    self.isScanningFiles = false
-                    self.fileScanProgress = 1.0
-                    self.statusMessage = "文件恢复扫描完成，共发现 \(hits.count) 个可恢复文件特征"
+                    guard let vm, vm.recoveryRunID == runID else { return }
+                    vm.carvedHits = hits
+                    vm.isScanningFiles = false
+                    vm.fileScanProgress = 1.0
+                    vm.statusMessage = "文件恢复扫描完成，共发现 \(hits.count) 个可恢复文件特征"
                 }
             } catch {
                 await MainActor.run {
-                    self.isScanningFiles = false
-                    self.errorMessage = error.localizedDescription
+                    guard let vm, vm.recoveryRunID == runID else { return }
+                    vm.isScanningFiles = false
+                    vm.errorMessage = error.localizedDescription
                 }
             }
         }
     }
 
     public func exportCarvedHit(_ hit: CarvedFileHit) {
-        guard let targetPath = activeRawScanPath else { return }
+        guard let targetPath = activeRawScanPath, let disk = selectedDisk else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -357,12 +426,19 @@ public final class DiskViewModel {
         panel.prompt = "导出到此文件夹"
         panel.title = "选择恢复文件保存目录（请勿保存回原损坏分区）"
 
-        if panel.runModal() == .OK, let dir = panel.url {
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        let sectorSize = Int(disk.blockSize > 0 ? disk.blockSize : 512)
+        let engine = carvingEngine
+        Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let dest = try carvingEngine.exportHit(hit, from: targetPath, toDirectory: dir)
-                statusMessage = "已恢复并导出文件：\(dest.lastPathComponent)"
+                let dest = try engine.exportHit(hit, from: targetPath, toDirectory: dir, sectorSize: sectorSize)
+                await MainActor.run { [weak self] in
+                    self?.statusMessage = "已恢复并导出文件：\(dest.lastPathComponent)"
+                }
             } catch {
-                errorMessage = error.localizedDescription
+                await MainActor.run { [weak self] in
+                    self?.errorMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -370,6 +446,8 @@ public final class DiskViewModel {
     public func startPartitionRecoveryScan() {
         guard let targetPath = activeRawScanPath, let disk = selectedDisk else { return }
         recoveryTask?.cancel()
+        let runID = UUID()
+        recoveryRunID = runID
         isScanningPartitions = true
         partitionScanProgress = 0
         recoveredPartitions = []
@@ -378,29 +456,34 @@ public final class DiskViewModel {
         let sectorSize = Int(disk.blockSize > 0 ? disk.blockSize : 512)
         let scanner = partitionScanner
 
-        recoveryTask = Task.detached(priority: .userInitiated) {
+        recoveryTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let vm = self
             do {
                 let hits = try scanner.scan(path: targetPath, sectorSize: sectorSize) { progress, _ in
                     Task { @MainActor in
-                        self.partitionScanProgress = progress
+                        guard let vm, vm.recoveryRunID == runID else { return }
+                        vm.partitionScanProgress = progress
                     }
                 }
                 await MainActor.run {
-                    self.recoveredPartitions = hits
-                    self.isScanningPartitions = false
-                    self.partitionScanProgress = 1.0
-                    self.statusMessage = "丢失分区扫描完成，发现 \(hits.count) 个分区/超级块特征"
+                    guard let vm, vm.recoveryRunID == runID else { return }
+                    vm.recoveredPartitions = hits
+                    vm.isScanningPartitions = false
+                    vm.partitionScanProgress = 1.0
+                    vm.statusMessage = "丢失分区扫描完成，发现 \(hits.count) 个分区/超级块特征"
                 }
             } catch {
                 await MainActor.run {
-                    self.isScanningPartitions = false
-                    self.errorMessage = error.localizedDescription
+                    guard let vm, vm.recoveryRunID == runID else { return }
+                    vm.isScanningPartitions = false
+                    vm.errorMessage = error.localizedDescription
                 }
             }
         }
     }
 
     public func cancelRecoveryScan() {
+        recoveryRunID = UUID()
         recoveryTask?.cancel()
         isScanningFiles = false
         isScanningPartitions = false
@@ -411,6 +494,8 @@ public final class DiskViewModel {
     public func startSurfaceScan(gridCount: Int = 300) {
         guard let targetPath = activeRawScanPath, let disk = selectedDisk else { return }
         surfaceTask?.cancel()
+        let runID = UUID()
+        surfaceRunID = runID
         isSurfaceScanning = true
         surfaceScanProgress = 0
         surfaceSummary = nil
@@ -422,7 +507,8 @@ public final class DiskViewModel {
         let sectorSize = Int(disk.blockSize > 0 ? disk.blockSize : 512)
         let engine = surfaceEngine
 
-        surfaceTask = Task.detached(priority: .userInitiated) {
+        surfaceTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let vm = self
             do {
                 let summary = try engine.scan(
                     path: targetPath,
@@ -430,31 +516,35 @@ public final class DiskViewModel {
                     sectorSize: sectorSize
                 ) { block, progress in
                     Task { @MainActor in
-                        if block.id < self.surfaceBlocks.count {
-                            self.surfaceBlocks[block.id] = block
+                        guard let vm, vm.surfaceRunID == runID else { return }
+                        if block.id < vm.surfaceBlocks.count {
+                            vm.surfaceBlocks[block.id] = block
                         }
-                        self.surfaceScanProgress = progress
+                        vm.surfaceScanProgress = progress
                     }
                 }
                 await MainActor.run {
-                    self.surfaceSummary = summary
-                    self.isSurfaceScanning = false
-                    self.surfaceScanProgress = 1.0
-                    self.statusMessage = String(
+                    guard let vm, vm.surfaceRunID == runID else { return }
+                    vm.surfaceSummary = summary
+                    vm.isSurfaceScanning = false
+                    vm.surfaceScanProgress = 1.0
+                    vm.statusMessage = String(
                         format: "坏道检测完成：扫描 %d 块，坏道/严重慢 %d 块，平均读取 %.1f MB/s",
                         summary.scannedBlocks, summary.badCount, summary.averageSpeedMBps
                     )
                 }
             } catch {
                 await MainActor.run {
-                    self.isSurfaceScanning = false
-                    self.errorMessage = error.localizedDescription
+                    guard let vm, vm.surfaceRunID == runID else { return }
+                    vm.isSurfaceScanning = false
+                    vm.errorMessage = error.localizedDescription
                 }
             }
         }
     }
 
     public func stopSurfaceScan() {
+        surfaceRunID = UUID()
         surfaceTask?.cancel()
         isSurfaceScanning = false
     }
@@ -476,31 +566,37 @@ public final class DiskViewModel {
 
     public func startBenchmark(mountPoint: String, sizeMB: Int) {
         diskTestTask?.cancel()
+        let runID = UUID()
+        diskTestRunID = runID
         isRunningDiskTest = true
         diskTestProgress = 0
         diskTestPhase = "初始化基准测速…"
         errorMessage = nil
         let engine = benchmarkEngine
 
-        diskTestTask = Task.detached(priority: .userInitiated) {
+        diskTestTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let vm = self
             do {
                 let finalReport = try engine.run(mountPoint: mountPoint, testSizeMB: sizeMB) { update in
                     Task { @MainActor in
-                        self.diskTestPhase = update.phase
-                        self.diskTestProgress = update.progress
-                        self.benchmarkReport = update.report
+                        guard let vm, vm.diskTestRunID == runID else { return }
+                        vm.diskTestPhase = update.phase
+                        vm.diskTestProgress = update.progress
+                        vm.benchmarkReport = update.report
                     }
                 }
                 await MainActor.run {
-                    self.benchmarkReport = finalReport
-                    self.isRunningDiskTest = false
-                    self.diskTestProgress = 1.0
-                    self.statusMessage = String(format: "基准测速完成：顺序写 %.1f / 读 %.1f MB/s", finalReport.seqWriteMBps, finalReport.seqReadMBps)
+                    guard let vm, vm.diskTestRunID == runID else { return }
+                    vm.benchmarkReport = finalReport
+                    vm.isRunningDiskTest = false
+                    vm.diskTestProgress = 1.0
+                    vm.statusMessage = String(format: "基准测速完成：顺序写 %.1f / 读 %.1f MB/s", finalReport.seqWriteMBps, finalReport.seqReadMBps)
                 }
             } catch {
                 await MainActor.run {
-                    self.isRunningDiskTest = false
-                    self.errorMessage = error.localizedDescription
+                    guard let vm, vm.diskTestRunID == runID else { return }
+                    vm.isRunningDiskTest = false
+                    vm.errorMessage = error.localizedDescription
                 }
             }
         }
@@ -508,6 +604,8 @@ public final class DiskViewModel {
 
     public func startQuickExpandTest(mountPoint: String, sizeMB: Int) {
         diskTestTask?.cancel()
+        let runID = UUID()
+        diskTestRunID = runID
         isRunningDiskTest = true
         diskTestProgress = 0
         diskTestPhase = "准备扩容与完整性校验…"
@@ -515,25 +613,29 @@ public final class DiskViewModel {
         errorMessage = nil
         let tester = expandTester
 
-        diskTestTask = Task.detached(priority: .userInitiated) {
+        diskTestTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let vm = self
             do {
                 let summary = try tester.run(mountPoint: mountPoint, testSizeMB: sizeMB) { cells, progress, phase in
                     Task { @MainActor in
-                        self.expandCells = cells
-                        self.diskTestProgress = progress
-                        self.diskTestPhase = phase
+                        guard let vm, vm.diskTestRunID == runID else { return }
+                        vm.expandCells = cells
+                        vm.diskTestProgress = progress
+                        vm.diskTestPhase = phase
                     }
                 }
                 await MainActor.run {
-                    self.expandSummary = summary
-                    self.isRunningDiskTest = false
-                    self.diskTestProgress = 1.0
-                    self.statusMessage = summary.verdictTitle
+                    guard let vm, vm.diskTestRunID == runID else { return }
+                    vm.expandSummary = summary
+                    vm.isRunningDiskTest = false
+                    vm.diskTestProgress = 1.0
+                    vm.statusMessage = summary.verdictTitle
                 }
             } catch {
                 await MainActor.run {
-                    self.isRunningDiskTest = false
-                    self.errorMessage = error.localizedDescription
+                    guard let vm, vm.diskTestRunID == runID else { return }
+                    vm.isRunningDiskTest = false
+                    vm.errorMessage = error.localizedDescription
                 }
             }
         }
@@ -541,6 +643,8 @@ public final class DiskViewModel {
 
     public func startAgingTest(mountPoint: String, rounds: Int, sizeMB: Int) {
         diskTestTask?.cancel()
+        let runID = UUID()
+        diskTestRunID = runID
         isRunningDiskTest = true
         diskTestProgress = 0
         diskTestPhase = "正在执行老化拷机测试…"
@@ -548,31 +652,36 @@ public final class DiskViewModel {
         errorMessage = nil
         let tester = agingTester
 
-        diskTestTask = Task.detached(priority: .userInitiated) {
+        diskTestTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let vm = self
             do {
                 let results = try tester.run(mountPoint: mountPoint, rounds: rounds, sizePerRoundMB: sizeMB) { res, progress in
                     Task { @MainActor in
-                        self.agingResults.append(res)
-                        self.diskTestProgress = progress
+                        guard let vm, vm.diskTestRunID == runID else { return }
+                        vm.agingResults.append(res)
+                        vm.diskTestProgress = progress
                     }
                 }
                 await MainActor.run {
-                    self.agingResults = results
-                    self.isRunningDiskTest = false
-                    self.diskTestProgress = 1.0
+                    guard let vm, vm.diskTestRunID == runID else { return }
+                    vm.agingResults = results
+                    vm.isRunningDiskTest = false
+                    vm.diskTestProgress = 1.0
                     let totalErrs = results.reduce(0) { $0 + $1.errorCount }
-                    self.statusMessage = "老化测试完成（\(results.count) 轮），总校验错误：\(totalErrs)"
+                    vm.statusMessage = "老化测试完成（\(results.count) 轮），总校验错误：\(totalErrs)"
                 }
             } catch {
                 await MainActor.run {
-                    self.isRunningDiskTest = false
-                    self.errorMessage = error.localizedDescription
+                    guard let vm, vm.diskTestRunID == runID else { return }
+                    vm.isRunningDiskTest = false
+                    vm.errorMessage = error.localizedDescription
                 }
             }
         }
     }
 
     public func cancelDiskTest() {
+        diskTestRunID = UUID()
         diskTestTask?.cancel()
         isRunningDiskTest = false
     }

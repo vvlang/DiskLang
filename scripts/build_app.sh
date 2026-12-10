@@ -3,7 +3,7 @@ set -euo pipefail
 
 APP_NAME="DiskLang"
 BUNDLE_ID="com.aiyeon.disklang"
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.2.15}"
 OUT_APP="dist/${APP_NAME}.app"
 
 if [[ "${UNIVERSAL:-0}" == "1" ]]; then
@@ -71,8 +71,8 @@ cat > "${OUT_APP}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "${OUT_APP}" || true
 chmod 755 "${OUT_APP}/Contents/MacOS/${APP_NAME}"
+codesign --force --deep --sign - "${OUT_APP}"
 
 if [[ "${CREATE_DMG:-0}" == "1" ]]; then
   echo "==> Creating DMG installer: ${OUT_DMG}..."

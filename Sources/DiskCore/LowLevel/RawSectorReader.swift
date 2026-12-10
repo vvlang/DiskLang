@@ -74,15 +74,29 @@ public protocol RawBlockReadable: Sendable {
 /// Standard POSIX file-based sector reader.
 /// Works directly on unencrypted raw `.dmg`/`.img` images without root, and on `/dev/rdisk*` when elevated.
 public struct FileRawBlockReader: RawBlockReadable {
+    /// macOS `<sys/disk.h>` ioctl codes for raw disk geometry.
+    private static let dkiocGetBlockSize: UInt = 0x4004_6418   // _IOR('d', 24, uint32_t)
+    private static let dkiocGetBlockCount: UInt = 0x4008_6419  // _IOR('d', 25, uint64_t)
+
     public init() {}
 
     public func readSector(path: String, lba: UInt64, sectorSize: Int = 512) throws -> Data {
-        try readBytes(path: path, offset: lba * UInt64(sectorSize), length: sectorSize)
+        guard sectorSize > 0 else {
+            throw DiskCoreError.invalidInput("无效的扇区大小: \(sectorSize)")
+        }
+        let (offset, overflow) = lba.multipliedReportingOverflow(by: UInt64(sectorSize))
+        guard !overflow else {
+            throw DiskCoreError.invalidInput("扇区 LBA 偏移溢出: \(lba)")
+        }
+        return try readBytes(path: path, offset: offset, length: sectorSize)
     }
 
     public func readBytes(path: String, offset: UInt64, length: Int) throws -> Data {
-        guard length > 0, length <= 16 * 1024 * 1024 else {
+        guard length > 0, length <= 32 * 1024 * 1024 else {
             throw DiskCoreError.invalidInput("无效的读取长度: \(length)")
+        }
+        guard offset <= UInt64(Int64.max) else {
+            throw DiskCoreError.invalidInput("读取偏移超出系统范围: \(offset)")
         }
 
         let fd = open(path, O_RDONLY)
@@ -98,12 +112,37 @@ public struct FileRawBlockReader: RawBlockReadable {
         }
 
         var buffer = [UInt8](repeating: 0, count: length)
-        let bytesRead = read(fd, &buffer, length)
-        if bytesRead < 0 {
-            let err = String(cString: strerror(errno))
-            throw DiskCoreError.rawAccessDenied("读取偏移 \(offset) 失败: \(err)")
+        var totalRead = 0
+        try buffer.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            while totalRead < length {
+                let n = read(fd, base.advanced(by: totalRead), length - totalRead)
+                if n == 0 {
+                    break
+                }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    let err = String(cString: strerror(errno))
+                    throw DiskCoreError.rawAccessDenied("读取偏移 \(offset) 失败: \(err)")
+                }
+                totalRead += n
+            }
         }
-        return Data(buffer.prefix(bytesRead))
+        return Data(buffer.prefix(totalRead))
+    }
+
+    /// Reads an arbitrary byte range even from sector-aligned raw devices (`/dev/rdisk*`),
+    /// rounding the underlying read to `sectorSize` boundaries and slicing the exact requested range.
+    public func readBytesAligned(path: String, offset: UInt64, length: Int, sectorSize: Int = 512) throws -> Data {
+        let align = UInt64(max(sectorSize, 512))
+        let alignedOffset = (offset / align) * align
+        let leadingSkip = Int(offset - alignedOffset)
+        let needed = leadingSkip + length
+        let alignedLength = Int(((UInt64(needed) + align - 1) / align) * align)
+        let raw = try readBytes(path: path, offset: alignedOffset, length: alignedLength)
+        guard raw.count > leadingSkip else { return Data() }
+        let end = min(raw.count, leadingSkip + length)
+        return raw.subdata(in: leadingSkip..<end)
     }
 
     public func totalSize(path: String) throws -> UInt64 {
@@ -113,10 +152,25 @@ public struct FileRawBlockReader: RawBlockReadable {
             throw DiskCoreError.rawAccessDenied("\(path): \(err)")
         }
         defer { close(fd) }
+        return Self.queryFileOrDeviceSize(fd: fd)
+    }
 
+    public static func queryFileOrDeviceSize(fd: Int32) -> UInt64 {
         var st = stat()
         if fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
             return UInt64(max(0, st.st_size))
+        }
+
+        // macOS raw/block devices (`/dev/rdisk*`, `/dev/disk*`) require DKIOCGETBLOCKCOUNT + DKIOCGETBLOCKSIZE
+        var blockSize: UInt32 = 0
+        var blockCount: UInt64 = 0
+        if ioctl(fd, dkiocGetBlockSize, &blockSize) == 0,
+           ioctl(fd, dkiocGetBlockCount, &blockCount) == 0,
+           blockSize > 0, blockCount > 0 {
+            let (total, overflow) = blockCount.multipliedReportingOverflow(by: UInt64(blockSize))
+            if !overflow {
+                return total
+            }
         }
 
         // Fallback via lseek SEEK_END
@@ -148,7 +202,8 @@ public struct FileRawBlockReader: RawBlockReadable {
         )
     }
 
-    /// Searches sectors for an ASCII or Hex byte pattern (up to `maxSectors` from `startLBA`).
+    /// Searches sectors for an ASCII or Hex byte pattern (up to `maxSectors` from `startLBA`),
+    /// using an overlap window so matches straddling chunk boundaries are never missed.
     public func searchPattern(
         path: String,
         pattern: Data,
@@ -157,36 +212,59 @@ public struct FileRawBlockReader: RawBlockReadable {
         sectorSize: Int = 512,
         maxHits: Int = 100
     ) throws -> [SectorSearchHit] {
-        guard !pattern.isEmpty else { return [] }
+        guard !pattern.isEmpty, sectorSize > 0 else { return [] }
         let chunkSectors = 128
         let chunkBytes = chunkSectors * sectorSize
+        let overlap = max(0, pattern.count - 1)
         var hits: [SectorSearchHit] = []
+        var seenOffsets = Set<UInt64>()
+        var tail = Data()
         var scanned: UInt64 = 0
 
         while scanned < maxSectors && hits.count < maxHits {
             let currentLBA = startLBA + scanned
             let toRead = min(UInt64(chunkSectors), maxSectors - scanned)
-            let data = try readBytes(path: path, offset: currentLBA * UInt64(sectorSize), length: Int(toRead) * sectorSize)
+            let chunkOffset = currentLBA * UInt64(sectorSize)
+            let data = try readBytes(path: path, offset: chunkOffset, length: Int(toRead) * sectorSize)
             if data.isEmpty { break }
 
-            var searchRange = data.startIndex..<data.endIndex
-            while let found = data.range(of: pattern, options: [], in: searchRange), hits.count < maxHits {
-                let relOffset = found.lowerBound - data.startIndex
-                let hitLBA = currentLBA + UInt64(relOffset / sectorSize)
-                let inSector = relOffset % sectorSize
-                let absOffset = currentLBA * UInt64(sectorSize) + UInt64(relOffset)
-                let snippetEnd = min(data.endIndex, found.lowerBound + 24)
-                let snippet = data[found.lowerBound..<snippetEnd].map { String(format: "%02X", $0) }.joined(separator: " ")
-
-                hits.append(SectorSearchHit(
-                    lba: hitLBA,
-                    offsetInSector: inSector,
-                    absoluteOffset: absOffset,
-                    preview: snippet
-                ))
-                searchRange = (found.lowerBound + 1)..<data.endIndex
+            let combined: Data
+            let baseOffset: UInt64
+            if !tail.isEmpty {
+                var buf = Data()
+                buf.reserveCapacity(tail.count + data.count)
+                buf.append(tail)
+                buf.append(data)
+                combined = buf
+                baseOffset = chunkOffset - UInt64(tail.count)
+            } else {
+                combined = data
+                baseOffset = chunkOffset
             }
 
+            var searchRange = combined.startIndex..<combined.endIndex
+            while let found = combined.range(of: pattern, options: [], in: searchRange), hits.count < maxHits {
+                let relOffset = found.lowerBound - combined.startIndex
+                let absOffset = baseOffset + UInt64(relOffset)
+                if seenOffsets.insert(absOffset).inserted {
+                    let hitLBA = absOffset / UInt64(sectorSize)
+                    let inSector = Int(absOffset % UInt64(sectorSize))
+                    let snippetEnd = min(combined.endIndex, found.lowerBound + 24)
+                    let snippet = combined[found.lowerBound..<snippetEnd].map { String(format: "%02X", $0) }.joined(separator: " ")
+
+                    hits.append(SectorSearchHit(
+                        lba: hitLBA,
+                        offsetInSector: inSector,
+                        absoluteOffset: absOffset,
+                        preview: snippet
+                    ))
+                }
+                searchRange = (found.lowerBound + 1)..<combined.endIndex
+            }
+
+            if overlap > 0 {
+                tail = Data(combined.suffix(min(overlap, combined.count)))
+            }
             if data.count < chunkBytes { break }
             scanned += toRead
         }
@@ -209,12 +287,13 @@ public enum SectorParser {
 
     public static func parseMBR(_ sector0: Data) -> MBRHeaderInfo? {
         guard sector0.count >= 512 else { return nil }
+        let start = sector0.startIndex
         let sig = readUInt16LE(sector0, offset: 510)
         var protective = false
         var activeCount = 0
 
         for i in 0..<4 {
-            let base = 446 + i * 16
+            let base = start + 446 + i * 16
             let partitionType = sector0[base + 4]
             if partitionType != 0 {
                 activeCount += 1
@@ -234,7 +313,8 @@ public enum SectorParser {
 
     public static func parseGPTHeader(_ sector1: Data) -> GPTHeaderInfo? {
         guard sector1.count >= 92 else { return nil }
-        let sigData = sector1.subdata(in: 0..<8)
+        let start = sector1.startIndex
+        let sigData = sector1[start..<(start + 8)]
         let sig = String(data: sigData, encoding: .ascii) ?? ""
         guard sig == "EFI PART" else { return nil }
 
@@ -244,7 +324,7 @@ public enum SectorParser {
         let backupLBA = readUInt64LE(sector1, offset: 32)
         let firstUsableLBA = readUInt64LE(sector1, offset: 40)
         let lastUsableLBA = readUInt64LE(sector1, offset: 48)
-        let diskGUID = formatMixedEndianGUID(sector1.subdata(in: 56..<72))
+        let diskGUID = formatMixedEndianGUID(sector1[(start + 56)..<(start + 72)])
         let entryStartLBA = readUInt64LE(sector1, offset: 72)
         let numEntries = readUInt32LE(sector1, offset: 80)
         let entrySize = readUInt32LE(sector1, offset: 84)
@@ -267,21 +347,23 @@ public enum SectorParser {
     /// Parses 128-byte GPT partition entries from raw entry array bytes (LBA 2..33).
     public static func parseGPTEntries(_ data: Data, entrySize: Int = 128) -> [GPTPartitionEntry] {
         guard entrySize >= 128 else { return [] }
+        let start = data.startIndex
         let count = data.count / entrySize
         var entries: [GPTPartitionEntry] = []
 
         for i in 0..<count {
-            let base = i * entrySize
-            let typeBytes = data.subdata(in: base..<(base + 16))
+            let relBase = i * entrySize
+            let absBase = start + relBase
+            let typeBytes = data[absBase..<(absBase + 16)]
             // All-zero Type GUID means unused entry
             if typeBytes.allSatisfy({ $0 == 0 }) { continue }
 
             let typeGUID = formatMixedEndianGUID(typeBytes)
-            let uniqueGUID = formatMixedEndianGUID(data.subdata(in: (base + 16)..<(base + 32)))
-            let firstLBA = readUInt64LE(data, offset: base + 32)
-            let lastLBA = readUInt64LE(data, offset: base + 40)
-            let attributes = readUInt64LE(data, offset: base + 48)
-            let nameData = data.subdata(in: (base + 56)..<(base + 128))
+            let uniqueGUID = formatMixedEndianGUID(data[(absBase + 16)..<(absBase + 32)])
+            let firstLBA = readUInt64LE(data, offset: relBase + 32)
+            let lastLBA = readUInt64LE(data, offset: relBase + 40)
+            let attributes = readUInt64LE(data, offset: relBase + 48)
+            let nameData = data[(absBase + 56)..<(absBase + 128)]
             let name = decodeUTF16LE(nameData)
 
             entries.append(GPTPartitionEntry(
@@ -347,8 +429,9 @@ public enum SectorParser {
 
     private static func decodeUTF16LE(_ data: Data) -> String {
         var units: [UInt16] = []
+        let start = data.startIndex
         for i in stride(from: 0, to: data.count - 1, by: 2) {
-            let u = UInt16(data[i]) | (UInt16(data[i + 1]) << 8)
+            let u = UInt16(data[start + i]) | (UInt16(data[start + i + 1]) << 8)
             if u == 0 { break }
             units.append(u)
         }
@@ -356,14 +439,16 @@ public enum SectorParser {
     }
 
     private static func readUInt16LE(_ data: Data, offset: Int) -> UInt16 {
-        UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        let i = data.startIndex + offset
+        return UInt16(data[i]) | (UInt16(data[i + 1]) << 8)
     }
 
     private static func readUInt32LE(_ data: Data, offset: Int) -> UInt32 {
-        UInt32(data[offset])
-            | (UInt32(data[offset + 1]) << 8)
-            | (UInt32(data[offset + 2]) << 16)
-            | (UInt32(data[offset + 3]) << 24)
+        let i = data.startIndex + offset
+        return UInt32(data[i])
+            | (UInt32(data[i + 1]) << 8)
+            | (UInt32(data[i + 2]) << 16)
+            | (UInt32(data[i + 3]) << 24)
     }
 
     private static func readUInt64LE(_ data: Data, offset: Int) -> UInt64 {
@@ -374,11 +459,12 @@ public enum SectorParser {
 
     private static func formatMixedEndianGUID(_ data: Data) -> String {
         guard data.count == 16 else { return "Invalid GUID" }
+        let start = data.startIndex
         let d1 = readUInt32LE(data, offset: 0)
         let d2 = readUInt16LE(data, offset: 4)
         let d3 = readUInt16LE(data, offset: 6)
-        let d4 = String(format: "%02X%02X", data[8], data[9])
-        let d5 = (10..<16).map { String(format: "%02X", data[$0]) }.joined()
+        let d4 = String(format: "%02X%02X", data[start + 8], data[start + 9])
+        let d5 = (10..<16).map { String(format: "%02X", data[start + $0]) }.joined()
         return String(format: "%08X-%04X-%04X-%@-%@", d1, d2, d3, d4, d5)
     }
 }

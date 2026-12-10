@@ -103,8 +103,8 @@ public struct FileCarvingEngine: Sendable {
         }
         defer { close(fd) }
 
-        let fileEnd = lseek(fd, 0, SEEK_END)
-        let totalToScan: UInt64 = fileEnd > 0 ? min(UInt64(fileEnd), maxScanBytes) : maxScanBytes
+        let detectedSize = FileRawBlockReader.queryFileOrDeviceSize(fd: fd)
+        let totalToScan: UInt64 = detectedSize > 0 ? min(detectedSize, maxScanBytes) : maxScanBytes
         guard totalToScan > 0 else { return [] }
 
         lseek(fd, 0, SEEK_SET)
@@ -162,10 +162,16 @@ public struct FileCarvingEngine: Sendable {
     public func exportHit(
         _ hit: CarvedFileHit,
         from sourcePath: String,
-        toDirectory outputDirectory: URL
+        toDirectory outputDirectory: URL,
+        sectorSize: Int = 512
     ) throws -> URL {
         let reader = FileRawBlockReader()
-        let data = try reader.readBytes(path: sourcePath, offset: hit.startOffset, length: hit.estimatedSize)
+        let data = try reader.readBytesAligned(
+            path: sourcePath,
+            offset: hit.startOffset,
+            length: hit.estimatedSize,
+            sectorSize: sectorSize
+        )
         try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
         let dest = outputDirectory.appendingPathComponent(hit.suggestedFileName)
         try data.write(to: dest, options: .atomic)
@@ -179,7 +185,7 @@ public struct FileCarvingEngine: Sendable {
         return true
     }
 
-    private func estimateSize(
+    internal func estimateSize(
         buffer: [UInt8],
         validCount: Int,
         startRel: Int,
@@ -187,14 +193,16 @@ public struct FileCarvingEngine: Sendable {
     ) -> Int {
         if let footer = fileType.footerBytes {
             let searchLimit = min(validCount, startRel + fileType.maxCarveSizeBytes)
-            if searchLimit > startRel + footer.count {
-                for pos in (startRel + fileType.headerBytes.count)...(searchLimit - footer.count) {
+            let lower = startRel + fileType.headerBytes.count
+            let upper = searchLimit - footer.count
+            if lower <= upper {
+                for pos in lower...upper {
                     if matches(buffer, at: pos, pattern: footer) {
                         return (pos + footer.count) - startRel
                     }
                 }
             }
         }
-        return min(validCount - startRel, min(fileType.maxCarveSizeBytes, 512 * 1024))
+        return max(fileType.headerBytes.count, min(validCount - startRel, min(fileType.maxCarveSizeBytes, 512 * 1024)))
     }
 }

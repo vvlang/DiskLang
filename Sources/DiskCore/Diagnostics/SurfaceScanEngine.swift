@@ -68,15 +68,23 @@ public struct SurfaceScanEngine: Sendable {
         }
         defer { close(fd) }
 
-        let fileEnd = lseek(fd, 0, SEEK_END)
-        let totalBytes: UInt64 = fileEnd > 0 ? min(UInt64(fileEnd), maxScanBytes) : maxScanBytes
+        // Bypass macOS Unified Buffer Cache so repeated surface scans measure real media latency
+        _ = fcntl(fd, F_NOCACHE, 1)
+        _ = fcntl(fd, F_RDAHEAD, 0)
+
+        let detectedSize = FileRawBlockReader.queryFileOrDeviceSize(fd: fd)
+        let totalBytes: UInt64 = detectedSize > 0 ? min(detectedSize, maxScanBytes) : maxScanBytes
         guard totalBytes > 0 else {
             throw DiskCoreError.invalidInput("目标磁盘或镜像大小为 0")
         }
 
+        let align = UInt64(max(sectorSize, 512))
         let blockCount = max(1, gridBlockCount)
-        let bytesPerBlock = max(UInt64(sectorSize), totalBytes / UInt64(blockCount))
-        let readChunkSize = Int(min(bytesPerBlock, 1024 * 1024)) // Read up to 1 MB per grid cell
+        // Align both stride and read length to exact multiples of `sectorSize` so `/dev/rdisk*` never fails with EINVAL
+        let rawBytesPerBlock = max(align, totalBytes / UInt64(blockCount))
+        let bytesPerBlock = max(align, (rawBytesPerBlock / align) * align)
+        let maxChunk = (UInt64(1024 * 1024) / align) * align
+        let readChunkSize = Int(min(bytesPerBlock, maxChunk)) // Up to 1 MB per grid cell, sector-aligned
         var buffer = [UInt8](repeating: 0, count: readChunkSize)
 
         var excellent = 0, good = 0, normal = 0, slow = 0, bad = 0

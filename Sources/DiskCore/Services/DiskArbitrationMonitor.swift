@@ -4,60 +4,95 @@ import DiskArbitration
 /// Observes macOS DiskArbitration events (disk attach, detach, partition/mount changes)
 /// and triggers a debounced callback so the UI refreshes automatically.
 public final class DiskArbitrationMonitor: @unchecked Sendable {
-    private var session: DASession?
     private let queue = DispatchQueue(label: "com.aiyeon.disklang.diskarbitration")
-    private var debounceWorkItem: DispatchWorkItem?
-    private var onChange: (@Sendable () -> Void)?
+    private let state: CallbackState
 
-    public init() {}
+    private final class CallbackState: @unchecked Sendable {
+        let queue: DispatchQueue
+        var session: DASession?
+        var debounceWorkItem: DispatchWorkItem?
+        var onChange: (@Sendable () -> Void)?
+        var isStopped = true
+
+        init(queue: DispatchQueue) {
+            self.queue = queue
+        }
+    }
+
+    public init() {
+        self.state = CallbackState(queue: queue)
+    }
 
     public func start(onChange: @escaping @Sendable () -> Void) {
-        stop()
-        self.onChange = onChange
+        queue.sync {
+            stopLocked()
+            state.onChange = onChange
+            state.isStopped = false
 
-        guard let session = DASessionCreate(kCFAllocatorDefault) else { return }
-        self.session = session
+            guard let session = DASessionCreate(kCFAllocatorDefault) else { return }
+            state.session = session
 
-        let context = Unmanaged.passUnretained(self).toOpaque()
+            // Pass a retained pointer to `CallbackState` (not `self`) so `deinit` cannot cause use-after-free.
+            let context = Unmanaged.passUnretained(state).toOpaque()
 
-        DARegisterDiskAppearedCallback(session, nil, { _, ctx in
-            guard let ctx else { return }
-            let monitor = Unmanaged<DiskArbitrationMonitor>.fromOpaque(ctx).takeUnretainedValue()
-            monitor.scheduleNotify()
-        }, context)
+            DARegisterDiskAppearedCallback(session, nil, Self.diskAppearedCallback, context)
+            DARegisterDiskDisappearedCallback(session, nil, Self.diskDisappearedCallback, context)
+            DARegisterDiskDescriptionChangedCallback(session, nil, nil, Self.diskChangedCallback, context)
 
-        DARegisterDiskDisappearedCallback(session, nil, { _, ctx in
-            guard let ctx else { return }
-            let monitor = Unmanaged<DiskArbitrationMonitor>.fromOpaque(ctx).takeUnretainedValue()
-            monitor.scheduleNotify()
-        }, context)
-
-        DARegisterDiskDescriptionChangedCallback(session, nil, nil, { _, _, ctx in
-            guard let ctx else { return }
-            let monitor = Unmanaged<DiskArbitrationMonitor>.fromOpaque(ctx).takeUnretainedValue()
-            monitor.scheduleNotify()
-        }, context)
-
-        DASessionSetDispatchQueue(session, queue)
+            DASessionSetDispatchQueue(session, queue)
+        }
     }
 
     public func stop() {
-        debounceWorkItem?.cancel()
-        debounceWorkItem = nil
-        if let session {
-            DASessionSetDispatchQueue(session, nil)
+        queue.sync {
+            stopLocked()
         }
-        session = nil
-        onChange = nil
     }
 
-    private func scheduleNotify() {
-        debounceWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            self?.onChange?()
+    private func stopLocked() {
+        state.isStopped = true
+        state.debounceWorkItem?.cancel()
+        state.debounceWorkItem = nil
+        if let session = state.session {
+            let context = Unmanaged.passUnretained(state).toOpaque()
+            DAUnregisterCallback(session, unsafeBitCast(Self.diskAppearedCallback, to: UnsafeMutableRawPointer.self), context)
+            DAUnregisterCallback(session, unsafeBitCast(Self.diskDisappearedCallback, to: UnsafeMutableRawPointer.self), context)
+            DAUnregisterCallback(session, unsafeBitCast(Self.diskChangedCallback, to: UnsafeMutableRawPointer.self), context)
+            DASessionSetDispatchQueue(session, nil)
         }
-        debounceWorkItem = item
-        queue.asyncAfter(deadline: .now() + 0.4, execute: item)
+        state.session = nil
+        state.onChange = nil
+    }
+
+    private static let diskAppearedCallback: DADiskAppearedCallback = { _, ctx in
+        guard let ctx else { return }
+        let st = Unmanaged<CallbackState>.fromOpaque(ctx).takeUnretainedValue()
+        DiskArbitrationMonitor.scheduleNotify(state: st)
+    }
+
+    private static let diskDisappearedCallback: DADiskDisappearedCallback = { _, ctx in
+        guard let ctx else { return }
+        let st = Unmanaged<CallbackState>.fromOpaque(ctx).takeUnretainedValue()
+        DiskArbitrationMonitor.scheduleNotify(state: st)
+    }
+
+    private static let diskChangedCallback: DADiskDescriptionChangedCallback = { _, _, ctx in
+        guard let ctx else { return }
+        let st = Unmanaged<CallbackState>.fromOpaque(ctx).takeUnretainedValue()
+        DiskArbitrationMonitor.scheduleNotify(state: st)
+    }
+
+    private static func scheduleNotify(state: CallbackState) {
+        guard !state.isStopped else { return }
+        state.debounceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak state] in
+            guard let state, !state.isStopped, let callback = state.onChange else { return }
+            DispatchQueue.global(qos: .utility).async {
+                callback()
+            }
+        }
+        state.debounceWorkItem = item
+        state.queue.asyncAfter(deadline: .now() + 0.4, execute: item)
     }
 
     deinit {

@@ -251,11 +251,13 @@ public struct DiskBenchmarkEngine: Sendable {
         }
 
         // 5. 4K Random QD32 Concurrent Write & Read (90% -> 100%)
+        if Task.isCancelled { return report }
         let (qd32WMB, qd32WIOPS) = runQD32Phase(path: seqURL.path, maxSlots: max4KSlots, seed: runID ^ 0x3232, isWrite: true)
         report.rand4KQD32WriteMBps = qd32WMB
         report.rand4KQD32WriteIOPS = qd32WIOPS
         onProgress(BenchmarkProgress(phase: "阶段 5/5：4K 随机高并发 (QD32)…", progress: 0.95, currentSpeedMBps: qd32WMB, report: report))
 
+        if Task.isCancelled { return report }
         let (qd32RMB, qd32RIOPS) = runQD32Phase(path: seqURL.path, maxSlots: max4KSlots, seed: runID ^ 0x6432, isWrite: false)
         report.rand4KQD32ReadMBps = qd32RMB
         report.rand4KQD32ReadIOPS = qd32RIOPS
@@ -275,12 +277,24 @@ public struct DiskBenchmarkEngine: Sendable {
         }
     }
 
+    private final class LockedFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() {
+            lock.lock(); cancelled = true; lock.unlock()
+        }
+        func isCancelled() -> Bool {
+            lock.lock(); defer { lock.unlock() }; return cancelled
+        }
+    }
+
     private func runQD32Phase(path: String, maxSlots: UInt64, seed: UInt64, isWrite: Bool) -> (Double, Double) {
         let workers = min(32, max(1, Int(maxSlots / 4)))
         let slotsPerWorker = max(1, maxSlots / UInt64(workers))
         let group = DispatchGroup()
         let queue = DispatchQueue(label: "com.aiyeon.disklang.qd32", attributes: .concurrent)
         let counter = LockedCounter()
+        let cancelFlag = LockedFlag()
         let start = ContinuousClock().now
 
         for w in 0..<workers {
@@ -295,7 +309,7 @@ public struct DiskBenchmarkEngine: Sendable {
                 var rng = (seed ^ (UInt64(w + 1) &* 0x9E37_79B9_7F4A_7C15)) | 1
                 var localOps: UInt64 = 0
                 let clock = ContinuousClock()
-                while localOps < 128 && Self.seconds(from: start.duration(to: clock.now)) < 1.5 {
+                while localOps < 128 && !cancelFlag.isCancelled() && Self.seconds(from: start.duration(to: clock.now)) < 1.5 {
                     rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17
                     let off = (UInt64(w) * slotsPerWorker + (rng % slotsPerWorker)) * 4096
                     do {
@@ -309,12 +323,16 @@ public struct DiskBenchmarkEngine: Sendable {
                         break
                     }
                 }
-                if isWrite { file.flushToMedia() }
+                if isWrite && !cancelFlag.isCancelled() { file.flushToMedia() }
                 counter.add(localOps)
             }
         }
 
-        group.wait()
+        while group.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
+            if Task.isCancelled {
+                cancelFlag.cancel()
+            }
+        }
         let secs = Self.seconds(from: start.duration(to: ContinuousClock().now))
         let totalOps = counter.get()
         let iops = Double(totalOps) / secs

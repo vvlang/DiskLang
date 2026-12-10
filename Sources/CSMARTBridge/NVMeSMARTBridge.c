@@ -165,8 +165,12 @@ static void populate_usb_and_io_stats(io_registry_entry_t media, NVMeSMARTBridge
         io_registry_entry_t parent = IO_OBJECT_NULL;
         kern_return_t pr = IORegistryEntryGetParentEntry(cur, kIOServicePlane, &parent);
         IOObjectRelease(cur);
+        cur = IO_OBJECT_NULL;
         if (pr != KERN_SUCCESS) break;
         cur = parent;
+    }
+    if (cur != IO_OBJECT_NULL) {
+        IOObjectRelease(cur);
     }
 }
 
@@ -205,7 +209,7 @@ static bool try_read_smart_from_service(io_service_t service, NVMeSMARTBridgeRes
         }
         (*smartIf)->Release(smartIf);
     }
-    (*plugIn)->Release(plugIn);
+    IODestroyPlugInInterface(plugIn);
     return ok;
 }
 
@@ -270,8 +274,12 @@ NVMeSMARTBridgeResult diskcraft_read_nvme_smart(const char *bsdName) {
         io_registry_entry_t parent = IO_OBJECT_NULL;
         kern_return_t pr = IORegistryEntryGetParentEntry(current, kIOServicePlane, &parent);
         IOObjectRelease(current);
+        current = IO_OBJECT_NULL;
         if (pr != KERN_SUCCESS) break;
         current = parent;
+    }
+    if (current != IO_OBJECT_NULL) {
+        IOObjectRelease(current);
     }
 
     IOObjectRelease(media);
@@ -295,6 +303,6 @@ int diskcraft_check_trim_support(const char *bsdName) {
     populate_storage_features(media, &tmp);
     IOObjectRelease(media);
 
-    if (!tmp.hasStorageFeatures) return 0;
+    if (!tmp.hasStorageFeatures) return -1;
     return tmp.trimUnmapSupported ? 1 : 0;
 }

@@ -34,14 +34,21 @@ public final class DirectIOFile {
 
     public func writeAll(_ bytes: [UInt8], count: Int? = nil) throws {
         let total = count ?? bytes.count
+        guard total >= 0, total <= bytes.count else {
+            throw DiskCoreError.invalidInput("无效的写入长度: \(total)")
+        }
         var written = 0
         try bytes.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             while written < total {
                 let n = write(fd, base.advanced(by: written), total - written)
-                if n <= 0 {
+                if n < 0 {
+                    if errno == EINTR { continue }
                     let err = String(cString: strerror(errno))
                     throw DiskCoreError.rawAccessDenied("写入失败: \(err)")
+                }
+                if n == 0 {
+                    throw DiskCoreError.rawAccessDenied("写入失败: 写入字节数为 0")
                 }
                 written += n
             }
@@ -50,14 +57,24 @@ public final class DirectIOFile {
 
     public func writeAt(offset: UInt64, bytes: [UInt8], count: Int? = nil) throws {
         let total = count ?? bytes.count
+        guard total >= 0, total <= bytes.count else {
+            throw DiskCoreError.invalidInput("无效的写入长度: \(total)")
+        }
+        guard offset <= UInt64(Int64.max) else {
+            throw DiskCoreError.invalidInput("写入偏移超出系统范围: \(offset)")
+        }
         var written = 0
         try bytes.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             while written < total {
                 let n = pwrite(fd, base.advanced(by: written), total - written, off_t(offset) + off_t(written))
-                if n <= 0 {
+                if n < 0 {
+                    if errno == EINTR { continue }
                     let err = String(cString: strerror(errno))
                     throw DiskCoreError.rawAccessDenied("定位写入失败: \(err)")
+                }
+                if n == 0 {
+                    throw DiskCoreError.rawAccessDenied("定位写入失败: 写入字节数为 0")
                 }
                 written += n
             }
@@ -66,14 +83,21 @@ public final class DirectIOFile {
 
     public func readExact(into bytes: inout [UInt8], count: Int? = nil) throws {
         let total = count ?? bytes.count
+        guard total >= 0, total <= bytes.count else {
+            throw DiskCoreError.invalidInput("无效的读取长度: \(total)")
+        }
         var readTotal = 0
         try bytes.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             while readTotal < total {
                 let n = read(fd, base.advanced(by: readTotal), total - readTotal)
-                if n <= 0 {
-                    let err = n == 0 ? "意外到达文件末尾" : String(cString: strerror(errno))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    let err = String(cString: strerror(errno))
                     throw DiskCoreError.rawAccessDenied("读取失败: \(err)")
+                }
+                if n == 0 {
+                    throw DiskCoreError.rawAccessDenied("读取失败: 意外到达文件末尾")
                 }
                 readTotal += n
             }
@@ -82,14 +106,24 @@ public final class DirectIOFile {
 
     public func readAt(offset: UInt64, into bytes: inout [UInt8], count: Int? = nil) throws {
         let total = count ?? bytes.count
+        guard total >= 0, total <= bytes.count else {
+            throw DiskCoreError.invalidInput("无效的读取长度: \(total)")
+        }
+        guard offset <= UInt64(Int64.max) else {
+            throw DiskCoreError.invalidInput("读取偏移超出系统范围: \(offset)")
+        }
         var readTotal = 0
         try bytes.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             while readTotal < total {
                 let n = pread(fd, base.advanced(by: readTotal), total - readTotal, off_t(offset) + off_t(readTotal))
-                if n <= 0 {
-                    let err = n == 0 ? "意外到达文件末尾" : String(cString: strerror(errno))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    let err = String(cString: strerror(errno))
                     throw DiskCoreError.rawAccessDenied("定位读取失败: \(err)")
+                }
+                if n == 0 {
+                    throw DiskCoreError.rawAccessDenied("定位读取失败: 意外到达文件末尾")
                 }
                 readTotal += n
             }
@@ -194,10 +228,10 @@ public enum TestPatternEngine {
         runID: UInt64,
         expectedOffset: UInt64
     ) -> VerifyStatus {
-        let foundMagic = UInt64(littleEndian: raw.load(fromByteOffset: base, as: UInt64.self))
-        let foundRunID = UInt64(littleEndian: raw.load(fromByteOffset: base + 8, as: UInt64.self))
-        let foundOffset = UInt64(littleEndian: raw.load(fromByteOffset: base + 16, as: UInt64.self))
-        let storedHash = UInt64(littleEndian: raw.load(fromByteOffset: base + 24, as: UInt64.self))
+        let foundMagic = UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: base, as: UInt64.self))
+        let foundRunID = UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: base + 8, as: UInt64.self))
+        let foundOffset = UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: base + 16, as: UInt64.self))
+        let storedHash = UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: base + 24, as: UInt64.self))
 
         if foundMagic != magic {
             var allZero = true
@@ -227,7 +261,7 @@ public enum TestPatternEngine {
         var i = 32
         while i < sectorSize {
             let expectedWord = splitmix64(&state)
-            let actualWord = UInt64(littleEndian: raw.load(fromByteOffset: base + i, as: UInt64.self))
+            let actualWord = UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: base + i, as: UInt64.self))
             if actualWord != expectedWord {
                 return .corrupted(reason: String(format: "偏移 0x%llX 字节 +%d 发生位翻转/校验失败", expectedOffset, i))
             }

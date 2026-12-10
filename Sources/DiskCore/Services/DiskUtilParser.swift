@@ -256,7 +256,7 @@ public enum DiskUtilParser {
 
     private static func uint32Value(_ value: Any?) -> UInt32? {
         if let v = value as? UInt32 { return v }
-        if let v = value as? Int, v >= 0 { return UInt32(v) }
+        if let v = value as? Int, let exact = UInt32(exactly: v) { return exact }
         if let v = value as? NSNumber { return v.uint32Value }
         return nil
     }
